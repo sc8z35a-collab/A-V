@@ -1,0 +1,41 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / Vite / Tauri
+node_modules/
+dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+
+# Downloaded third-party official binaries (fetched at build time with SHA-256 verification)
+apps/desktop/src-tauri/resources/bin/
+dist-portable/
+*.zip
+
+# Android / Gradle
+apps/android-companion/.gradle/
+apps/android-companion/build/
+apps/android-companion/app/build/
+apps/android-companion/local.properties
+apps/android-companion/.idea/
+apps/android-companion/app/src/main/jniLibs/
+apps/android-companion/app/src/main/java/uniffi/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Local runtime state & keys (NEVER commit)
+.poco-remote/
+*.key
+*.pem
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
