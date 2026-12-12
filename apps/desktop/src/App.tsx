@@ -373,6 +373,7 @@ export function App() {
   const isLocalAdbError =
     Boolean(errorBanner?.includes("LOCAL_ADB_STOPPED")) ||
     Boolean(errorBanner?.includes("ADB接続に失敗"));
+  const isAdbUnauthorized = Boolean(errorBanner?.includes("ADB_UNAUTHORIZED"));
 
   return (
     <div className="app-shell">
@@ -382,7 +383,7 @@ export function App() {
             F7
           </div>
           <div>
-            <h1 className="brand-title">POCO Remote</h1>
+            <h1 className="brand-title">POCO Remote v0.1.2</h1>
             <p className="brand-sub">
               Windows 11 非管理者ポータブル × POCO F7 (HyperOS 4 / Android 17)
             </p>
@@ -425,8 +426,9 @@ export function App() {
       )}
 
       {errorBanner && (
-        <div className="alert alert--danger" role="alert">
-          <strong>エラー:</strong> {errorBanner.replace(/^LOCAL_ADB_STOPPED:\s*/, "")}
+        <div className={`alert ${isAdbUnauthorized ? "alert--warn" : "alert--danger"}`} role="alert">
+          <strong>{isAdbUnauthorized ? "端末側の許可が必要です:" : "エラー:"}</strong>{" "}
+          {errorBanner.replace(/^(LOCAL_ADB_STOPPED|ADB_UNAUTHORIZED):\s*/, "")}
           {isLocalAdbError && (
             <div className="btn-row" style={{ marginTop: 8 }}>
               <button
@@ -435,6 +437,18 @@ export function App() {
                 onClick={openAdbDialog}
               >
                 今すぐ ADB 5555 を有効化（PowerShell 不要）
+              </button>
+            </div>
+          )}
+          {isAdbUnauthorized && (
+            <div className="btn-row" style={{ marginTop: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy !== null}
+                onClick={() => void handleLaunchScrcpy(false)}
+              >
+                POCO F7 で「許可」したので今すぐ再接続
               </button>
             </div>
           )}
@@ -1011,6 +1025,11 @@ export function App() {
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <ol style={{ margin: 0, paddingLeft: 20, fontSize: "0.84rem" }}>
+                <li>
+                  <strong>重要:</strong> 開発者向けオプションの{" "}
+                  <strong>「USB デバッグ」も必ず ON のまま</strong>{" "}
+                  にしてください（OFF のままだと Wi-Fi を切った瞬間にポート 5555 が停止します）。
+                </li>
                 <li>
                   PC と同じ Wi-Fi に一時接続し、POCO F7 の{" "}
                   <strong>開発者向けオプション → ワイヤレスデバッグ</strong> を ON にして開く

@@ -37,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -51,6 +52,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,6 +111,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CompanionScreen() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val store = remember { TunnelStore(context) }
     val scope = rememberCoroutineScope()
     val runtime by TunnelForegroundService.state.collectAsState()
@@ -114,6 +119,9 @@ private fun CompanionScreen() {
     var trustedPcs by remember { mutableStateOf(store.getTrustedPcs()) }
     var pcTicketInput by remember { mutableStateOf("") }
     var adbReadyManual by remember { mutableStateOf(false) }
+    var usbDebuggingEnabled by remember {
+        mutableStateOf(DeviceTelemetryCollector.isUsbDebuggingEnabled(context))
+    }
     var batteryIgnored by remember {
         mutableStateOf(DeviceTelemetryCollector.isBatteryOptimizationIgnored(context))
     }
@@ -125,6 +133,17 @@ private fun CompanionScreen() {
             deviceName = "${Build.MODEL} (HyperOS 4)",
             homeRelayUrl = runtime.homeRelayUrl,
         )
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                usbDebuggingEnabled = DeviceTelemetryCollector.isUsbDebuggingEnabled(context)
+                batteryIgnored = DeviceTelemetryCollector.isBatteryOptimizationIgnored(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
@@ -145,7 +164,7 @@ private fun CompanionScreen() {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text(
-            text = "POCO Remote Companion",
+            text = "POCO Remote Companion v${BuildConfig.VERSION_NAME}",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
             color = PocoYellow,
@@ -204,6 +223,16 @@ private fun CompanionScreen() {
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
+                    text = "開発者オプション「USB デバッグ」: " +
+                        if (usbDebuggingEnabled) {
+                            "ON (Wi-Fi 切断後も 5555 維持可)"
+                        } else {
+                            "OFF — Wi-Fi 切断後も 5555 を維持するため必ず ON にしてください"
+                        },
+                    color = if (usbDebuggingEnabled) SignalEmerald else Color(0xFFFBBF24),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
                     text = "端末 ID: ${phoneEndpointId.take(20)}…",
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
@@ -245,10 +274,12 @@ private fun CompanionScreen() {
                                 adbReadyManual = withContext(Dispatchers.IO) {
                                     TunnelForegroundService.probeAdbNow(store.getLocalAdbPort())
                                 }
+                                usbDebuggingEnabled =
+                                    DeviceTelemetryCollector.isUsbDebuggingEnabled(context)
                                 statusBanner = if (adbReadyManual) {
                                     "127.0.0.1:${store.getLocalAdbPort()} で adbd の稼働を確認しました！"
                                 } else {
-                                    "ローカル ADB が停止中です。Windows 11 アプリの「ADB 5555 有効化 (PS不要)」ボタンから USB または一時 Wi-Fi で 1 回有効化してください。"
+                                    "ローカル ADB が停止中です。開発者オプションで「USB デバッグ」を ON にした上で、Windows 11 アプリの「ADB 5555 有効化 (PS不要)」から有効化してください。"
                                 }
                             }
                         },

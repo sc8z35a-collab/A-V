@@ -107,8 +107,8 @@ class TunnelForegroundService : Service() {
                 val store = TunnelStore(applicationContext)
                 val adbPort = store.getLocalAdbPort()
                 val srv = nativeService ?: AndroidTunnelService().also { nativeService = it }
-                val adbReady = srv.checkLocalAdbReady(adbPort.toUShort())
-                val telemetry = DeviceTelemetryCollector.collect(applicationContext, adbPort, adbReady)
+                val propReady = DeviceTelemetryCollector.detectAdbTcpPort() == adbPort
+                val telemetry = DeviceTelemetryCollector.collect(applicationContext, adbPort, propReady)
                 val allowedIds = store.getTrustedPcs().map { it.endpointId }
 
                 val status = srv.start(
@@ -146,13 +146,20 @@ class TunnelForegroundService : Service() {
         val store = TunnelStore(applicationContext)
         val adbPort = store.getLocalAdbPort()
         val status = srv.getStatus(store.getEndpointId(), adbPort.toUShort())
+        val propReady = DeviceTelemetryCollector.detectAdbTcpPort() == adbPort
+        val effectiveAdbReady = status.localAdbReady || propReady
         val telemetry = DeviceTelemetryCollector.collect(
             applicationContext,
             adbPort,
-            status.localAdbReady,
+            effectiveAdbReady,
         )
         srv.updateTelemetry(telemetry)
-        publishStatus(status, telemetry.networkType, telemetry.batteryPercent, null)
+        publishStatus(
+            status.copy(localAdbReady = effectiveAdbReady),
+            telemetry.networkType,
+            telemetry.batteryPercent,
+            null,
+        )
     }
 
     private fun publishStatus(
@@ -296,7 +303,9 @@ class TunnelForegroundService : Service() {
         fun probeAdbNow(adbPort: Int): Boolean {
             return runCatching {
                 val srv = nativeService ?: AndroidTunnelService().also { nativeService = it }
-                srv.checkLocalAdbReady(adbPort.toUShort())
+                val ready = srv.checkLocalAdbReady(adbPort.toUShort())
+                _state.value = _state.value.copy(localAdbReady = ready)
+                ready
             }.getOrDefault(false)
         }
     }

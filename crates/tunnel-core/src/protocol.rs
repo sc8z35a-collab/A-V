@@ -17,6 +17,9 @@ pub const STREAM_KIND_ADB_FORWARD: u8 = 0x01;
 /// Stream kind: length-prefixed JSON control, heartbeat (RTT), and device telemetry.
 pub const STREAM_KIND_CONTROL: u8 = 0x02;
 
+/// QUIC stream application error code used when the phone's loopback `adbd` refuses connection.
+pub const STREAM_ERR_LOCAL_ADB_REFUSED: u32 = 55;
+
 /// URI prefix for QR code pairing tickets.
 pub const PAIRING_URI_PREFIX: &str = "pocoremote://pair/v1/";
 

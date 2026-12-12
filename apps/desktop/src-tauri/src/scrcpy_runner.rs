@@ -156,7 +156,26 @@ pub async fn adb_ensure_server(
     Ok(())
 }
 
-/// Runs `adb connect <loopback_addr>` through the encrypted loopback tunnel with startup retry.
+/// Queries `adb devices` for the current state of `serial` (e.g., `"device"`, `"unauthorized"`, `"offline"`).
+async fn query_adb_device_state(
+    adb_path: &Path,
+    adb_home: &Path,
+    enable_adb_mdns: bool,
+    serial: &str,
+) -> Option<String> {
+    let mut cmd = Command::new(adb_path);
+    cmd.arg("devices");
+    configure_portable_env(&mut cmd, adb_home, enable_adb_mdns);
+    let output = cmd.output().await.ok()?;
+    let devices = parse_adb_devices_output(&String::from_utf8_lossy(&output.stdout));
+    devices
+        .into_iter()
+        .find(|(s, _)| s == serial)
+        .map(|(_, st)| st)
+}
+
+/// Runs `adb connect <loopback_addr>` through the encrypted loopback tunnel with startup retry
+/// and RSA authorization (`unauthorized`) / stale `offline` state inspection.
 pub async fn adb_connect_loopback(
     adb_path: &Path,
     adb_home: &Path,
@@ -183,12 +202,37 @@ pub async fn adb_connect_loopback(
         .trim()
         .to_string();
 
+        if combined.contains("failed to authenticate") {
+            return Err(
+                "ADB_UNAUTHORIZED: POCO F7 の画面に表示された「USB デバッグを許可しますか？」で「常に許可」にチェックを入れて「許可」をタップしてから、もう一度「リモート画面を起動」を押してください。"
+                    .to_string(),
+            );
+        }
+
         let ok = output.status.success()
             && !combined.contains("cannot connect")
             && !combined.contains("failed to connect")
             && (combined.contains("connected to") || combined.contains("already connected"));
         if ok {
-            return Ok(combined);
+            match query_adb_device_state(adb_path, adb_home, enable_adb_mdns, loopback_addr)
+                .await
+                .as_deref()
+            {
+                Some("unauthorized") => {
+                    return Err(
+                        "ADB_UNAUTHORIZED: POCO F7 の画面に表示された「USB デバッグを許可しますか？」で「常に許可」にチェックを入れて「許可」をタップしてから、もう一度「リモート画面を起動」を押してください。"
+                            .to_string(),
+                    );
+                }
+                Some("offline") if attempt == 1 => {
+                    adb_disconnect_loopback(adb_path, adb_home, enable_adb_mdns, loopback_addr)
+                        .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    last_msg = format!("{combined} (device offline)");
+                    continue;
+                }
+                _ => return Ok(combined),
+            }
         }
         last_msg = combined;
         if attempt == 1 {
@@ -246,19 +290,26 @@ pub async fn adb_enable_tcpip_via_usb(
     }
     adb_ensure_server(adb_path, adb_home, enable_adb_mdns).await?;
 
-    let mut list_cmd = Command::new(adb_path);
-    list_cmd.arg("devices");
-    configure_portable_env(&mut list_cmd, adb_home, enable_adb_mdns);
-    let list_out = list_cmd
-        .output()
-        .await
-        .map_err(|e| format!("adb devices の実行に失敗しました: {e}"))?;
-    let devices = parse_adb_devices_output(&String::from_utf8_lossy(&list_out.stdout));
-
-    let usb_devices: Vec<&(String, String)> = devices
-        .iter()
-        .filter(|(serial, _)| !serial.starts_with("127.0.0.1:") && !serial.contains(':'))
-        .collect();
+    let mut usb_devices: Vec<(String, String)> = Vec::new();
+    for attempt in 1..=2 {
+        let mut list_cmd = Command::new(adb_path);
+        list_cmd.arg("devices");
+        configure_portable_env(&mut list_cmd, adb_home, enable_adb_mdns);
+        let list_out = list_cmd
+            .output()
+            .await
+            .map_err(|e| format!("adb devices の実行に失敗しました: {e}"))?;
+        let devices = parse_adb_devices_output(&String::from_utf8_lossy(&list_out.stdout));
+        usb_devices = devices
+            .into_iter()
+            .filter(|(serial, _)| !serial.starts_with("127.0.0.1:") && !serial.contains(':'))
+            .collect();
+        if !usb_devices.is_empty() || attempt == 2 {
+            break;
+        }
+        // Allow newly started adb daemon a brief moment to finish USB enumeration on Windows.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    }
 
     if usb_devices.is_empty() {
         return Err(
@@ -269,7 +320,7 @@ pub async fn adb_enable_tcpip_via_usb(
 
     if let Some((serial, _)) = usb_devices.iter().find(|(_, st)| st == "unauthorized") {
         return Err(format!(
-            "端末 ({serial}) が未承認 (unauthorized) です。POCO F7 の画面に表示されている「USB デバッグを許可しますか？」で「許可」をタップしてから再実行してください。"
+            "端末 ({serial}) が未承認 (unauthorized) です。POCO F7 の画面に表示されている「USB デバッグを許可しますか？」で「常に許可」→「許可」をタップしてから再実行してください。"
         ));
     }
 
@@ -302,7 +353,7 @@ pub async fn adb_enable_tcpip_via_usb(
     }
 
     Ok(format!(
-        "USB 経由で端末 ({target_serial}) のローカル ADB (ポート {port}) を有効化しました ({combined})。USB ケーブルを抜いて 4G/5G で接続できます！"
+        "USB 経由で端末 ({target_serial}) のローカル ADB (ポート {port}) を有効化しました ({combined})。USB ケーブルを抜いて 4G/5G で接続できます！（※ 開発者向けオプションの「USB デバッグ」は ON のままにしてください）"
     ))
 }
 
@@ -329,32 +380,38 @@ pub async fn adb_enable_tcpip_via_wifi(
 
     adb_ensure_server(adb_path, adb_home, enable_adb_mdns).await?;
 
-    // Optional step 1: Pair using 6-digit pairing code if provided.
-    if let (Some(p_addr), Some(p_code)) = (
+    let paired_now = match (
         pair_addr.map(str::trim).filter(|s| !s.is_empty()),
         pair_code.map(str::trim).filter(|s| !s.is_empty()),
     ) {
-        if !p_addr.contains(':') {
-            return Err("ペアリング用 IP:ポート の形式が正しくありません（例: 192.168.1.25:41234）".to_string());
+        (Some(p_addr), Some(p_code)) => {
+            if !p_addr.contains(':') {
+                return Err("ペアリング用 IP:ポート の形式が正しくありません（例: 192.168.1.25:41234）".to_string());
+            }
+            let mut pair_cmd = Command::new(adb_path);
+            pair_cmd.args(["pair", p_addr, p_code]);
+            configure_portable_env(&mut pair_cmd, adb_home, enable_adb_mdns);
+            let pair_out = pair_cmd
+                .output()
+                .await
+                .map_err(|e| format!("adb pair 実行エラー: {e}"))?;
+            let pair_msg = format!(
+                "{} {}",
+                String::from_utf8_lossy(&pair_out.stdout).trim(),
+                String::from_utf8_lossy(&pair_out.stderr).trim()
+            )
+            .trim()
+            .to_string();
+            if !pair_out.status.success()
+                || pair_msg.contains("Failed")
+                || pair_msg.contains("error:")
+            {
+                return Err(format!("ワイヤレスデバッグのペアリングに失敗しました: {pair_msg}"));
+            }
+            true
         }
-        let mut pair_cmd = Command::new(adb_path);
-        pair_cmd.args(["pair", p_addr, p_code]);
-        configure_portable_env(&mut pair_cmd, adb_home, enable_adb_mdns);
-        let pair_out = pair_cmd
-            .output()
-            .await
-            .map_err(|e| format!("adb pair 実行エラー: {e}"))?;
-        let pair_msg = format!(
-            "{} {}",
-            String::from_utf8_lossy(&pair_out.stdout).trim(),
-            String::from_utf8_lossy(&pair_out.stderr).trim()
-        )
-        .trim()
-        .to_string();
-        if !pair_out.status.success() || pair_msg.contains("Failed") || pair_msg.contains("error:") {
-            return Err(format!("ワイヤレスデバッグのペアリングに失敗しました: {pair_msg}"));
-        }
-    }
+        _ => false,
+    };
 
     // Step 2: Connect to the phone's Wireless Debugging main IP:port.
     let mut conn_cmd = Command::new(adb_path);
@@ -374,8 +431,14 @@ pub async fn adb_enable_tcpip_via_wifi(
     if !conn_out.status.success()
         || conn_msg.contains("cannot connect")
         || conn_msg.contains("failed to connect")
+        || conn_msg.contains("failed to authenticate")
     {
-        return Err(format!("一時 Wi-Fi ADB 接続に失敗しました: {conn_msg}"));
+        let hint = if paired_now {
+            "PC と POCO F7 が一時的に同じ Wi-Fi に接続されているか確認してください。"
+        } else {
+            "初回は上の「ペアリング用 IP:ポート」と「6 桁ペアリングコード」も入力し、PC と同じ Wi-Fi に一時接続してから実行してください。"
+        };
+        return Err(format!("一時 Wi-Fi ADB 接続に失敗しました ({conn_msg})。{hint}"));
     }
 
     // Step 3: Switch phone adbd into loopback-reachable TCP 5555 mode.
@@ -402,7 +465,7 @@ pub async fn adb_enable_tcpip_via_wifi(
     }
 
     Ok(format!(
-        "一時 Wi-Fi 経由でローカル ADB (ポート {port}) を有効化しました ({tcpip_msg})。以降は POCO F7 の Wi-Fi をオフにして 4G/5G のみで操作できます！"
+        "一時 Wi-Fi 経由でローカル ADB (ポート {port}) を有効化しました ({tcpip_msg})。重要: Wi-Fi を切った後もポート {port} を維持するため、開発者向けオプションの「USB デバッグ」も必ず ON のままにしてください！"
     ))
 }
 

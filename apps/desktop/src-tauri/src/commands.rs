@@ -336,22 +336,13 @@ pub async fn launch_scrcpy(
     state: State<'_, AppState>,
     force_uhid: Option<bool>,
 ) -> Result<ScrcpySessionStatus, String> {
-    let (proxy_addr, phone_adb_ready) = {
+    let proxy_addr = {
         let guard = state.tunnel.lock().await;
         let client = guard.as_ref().ok_or_else(|| {
             "先に POCO F7 への暗号化トンネルを接続してください".to_string()
         })?;
-        let st = client.status();
-        let ready = st.telemetry.map(|t| t.local_adb_ready).unwrap_or(true);
-        (client.local_proxy_addr().to_string(), ready)
+        client.local_proxy_addr().to_string()
     };
-
-    if !phone_adb_ready {
-        return Err(
-            "LOCAL_ADB_STOPPED: E2EE トンネルは接続済みですが、POCO F7 側の「ローカル ADB (127.0.0.1:5555)」が停止中です。上の「ADB 5555 有効化 (PowerShell 不要)」ボタンから USB または一時 Wi-Fi で 1 回有効化してください。"
-                .to_string(),
-        );
-    }
 
     let bins = resolve_binaries();
     let adb_path = bins.adb_path.ok_or_else(|| {
@@ -370,13 +361,39 @@ pub async fn launch_scrcpy(
         .push_log(format!("[adb] Connecting to loopback proxy {proxy_addr}..."))
         .await;
 
-    let adb_msg = adb_connect_loopback(
+    let adb_msg = match adb_connect_loopback(
         &adb_path,
         state.storage.adb_home_dir(),
         settings.enable_adb_mdns,
         &proxy_addr,
     )
-    .await?;
+    .await
+    {
+        Ok(msg) => msg,
+        Err(err) => {
+            if err.starts_with("ADB_UNAUTHORIZED:") {
+                state.push_log(format!("[adb] {err}")).await;
+                return Err(err);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let phone_adb_ready = {
+                let guard = state.tunnel.lock().await;
+                guard
+                    .as_ref()
+                    .and_then(|c| c.status().telemetry)
+                    .map(|t| t.local_adb_ready)
+            };
+            if phone_adb_ready == Some(false) {
+                let msg = format!(
+                    "LOCAL_ADB_STOPPED: E2EE トンネルは接続済みですが、POCO F7 側の「ローカル ADB (127.0.0.1:5555)」が停止中（接続拒否）です。上の「ADB 5555 有効化 (PS不要)」ボタンから USB または一時 Wi-Fi で有効化し、開発者向けオプションの「USB デバッグ」を ON のままにしてください。（詳細: {err}）"
+                );
+                state.push_log(format!("[adb] {msg}")).await;
+                return Err(msg);
+            }
+            state.push_log(format!("[adb] {err}")).await;
+            return Err(err);
+        }
+    };
     state.push_log(format!("[adb] {adb_msg}")).await;
 
     let logs_arc = state.logs.clone();

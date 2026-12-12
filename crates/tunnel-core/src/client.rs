@@ -21,8 +21,8 @@ use crate::endpoint::{
 use crate::error::TunnelError;
 use crate::identity::{DeviceIdentity, TransportPolicy, parse_endpoint_id};
 use crate::protocol::{
-    ControlMessage, DeviceTelemetry, STREAM_KIND_ADB_FORWARD, STREAM_KIND_CONTROL, TUNNEL_ALPN,
-    read_control_message, write_control_message,
+    ControlMessage, DeviceTelemetry, STREAM_ERR_LOCAL_ADB_REFUSED, STREAM_KIND_ADB_FORWARD,
+    STREAM_KIND_CONTROL, TUNNEL_ALPN, read_control_message, write_control_message,
 };
 
 /// Configuration for starting a PC-side E2EE tunnel to a paired POCO F7.
@@ -262,8 +262,15 @@ impl PcTunnelClient {
                                 debug!(%peer_addr, "Accepted local loopback ADB stream");
                                 let _ = tcp_stream.set_nodelay(true);
                                 let conn_clone = accept_conn.clone();
+                                let status_tx_clone = accept_status_tx.clone();
                                 tokio::spawn(async move {
-                                    if let Err(err) = forward_adb_tcp_stream(tcp_stream, conn_clone).await {
+                                    if let Err(err) = forward_adb_tcp_stream(
+                                        tcp_stream,
+                                        conn_clone,
+                                        status_tx_clone,
+                                    )
+                                    .await
+                                    {
                                         debug!(%err, "ADB forwarded stream ended");
                                     }
                                 });
@@ -338,6 +345,7 @@ impl PcTunnelClient {
 async fn forward_adb_tcp_stream(
     tcp_stream: TcpStream,
     conn: Connection,
+    status_tx: watch::Sender<PcTunnelStatus>,
 ) -> Result<(), TunnelError> {
     let (mut quic_send, mut quic_recv) = conn
         .open_bi()
@@ -358,18 +366,75 @@ async fn forward_adb_tcp_stream(
         res
     };
 
+    let status_tx_recv = status_tx.clone();
     let phone_to_pc = async {
-        let res = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
-        let _ = tcp_write.shutdown().await;
-        res
+        let mut buf = [0u8; 16 * 1024];
+        let mut received_any = false;
+        loop {
+            match quic_recv.read(&mut buf).await {
+                Ok(Some(n)) => {
+                    if !received_any {
+                        received_any = true;
+                        status_tx_recv.send_modify(|s| {
+                            if let Some(ref mut tel) = s.telemetry {
+                                tel.local_adb_ready = true;
+                            }
+                        });
+                    }
+                    if let Err(e) = tcp_write.write_all(&buf[..n]).await {
+                        return Err(e.to_string());
+                    }
+                }
+                Ok(None) => {
+                    let _ = tcp_write.shutdown().await;
+                    return Ok(false);
+                }
+                Err(iroh::endpoint::ReadError::Reset(code)) => {
+                    let _ = tcp_write.shutdown().await;
+                    let refused = code.into_inner() == u64::from(STREAM_ERR_LOCAL_ADB_REFUSED);
+                    if refused {
+                        status_tx_recv.send_modify(|s| {
+                            if let Some(ref mut tel) = s.telemetry {
+                                tel.local_adb_ready = false;
+                            }
+                            s.last_message = Some(
+                                "Phone local adbd (127.0.0.1:5555) refused connection".to_string(),
+                            );
+                        });
+                    }
+                    return Ok(refused);
+                }
+                Err(e) => {
+                    let _ = tcp_write.shutdown().await;
+                    return Err(e.to_string());
+                }
+            }
+        }
     };
 
-    let (r1, r2) = tokio::join!(pc_to_phone, phone_to_pc);
-    if let Err(e) = r1 {
-        debug!(%e, "pc->phone stream copy ended");
-    }
-    if let Err(e) = r2 {
-        debug!(%e, "phone->pc stream copy ended");
+    tokio::pin!(pc_to_phone);
+    tokio::pin!(phone_to_pc);
+
+    tokio::select! {
+        r1 = &mut pc_to_phone => {
+            if let Err(e) = r1 {
+                debug!(%e, "pc->phone stream copy ended");
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut phone_to_pc).await;
+        }
+        r2 = &mut phone_to_pc => {
+            match r2 {
+                Ok(true) => {
+                    debug!("phone local adbd refused forwarded stream");
+                }
+                Ok(false) => {
+                    let _ = tokio::time::timeout(Duration::from_millis(150), &mut pc_to_phone).await;
+                }
+                Err(e) => {
+                    debug!(%e, "phone->pc stream copy ended");
+                }
+            }
+        }
     }
     Ok(())
 }

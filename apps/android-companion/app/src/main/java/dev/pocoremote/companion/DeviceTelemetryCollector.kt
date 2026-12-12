@@ -121,6 +121,30 @@ object DeviceTelemetryCollector {
         }
     }
 
+    fun isUsbDebuggingEnabled(context: Context): Boolean {
+        return try {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Reads `service.adb.tcp.port` non-destructively when permitted by SELinux.
+     * Returns null if unset or restricted, so callers never open spurious TCP connections.
+     */
+    fun detectAdbTcpPort(): Int? {
+        return try {
+            val clazz = Class.forName("android.os.SystemProperties")
+            val get = clazz.getMethod("get", String::class.java, String::class.java)
+            val raw = (get.invoke(null, "service.adb.tcp.port", "") as? String)?.trim().orEmpty()
+            val parsed = raw.toIntOrNull()
+            if (parsed != null && parsed > 0) parsed else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun detectNetworkType(context: Context): String {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return "Unknown"

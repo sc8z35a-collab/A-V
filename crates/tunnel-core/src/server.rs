@@ -2,6 +2,7 @@
 //! trusted Windows PCs over 4G/5G/Wi-Fi and forwards streams to `127.0.0.1:<adb_port>`.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -20,8 +21,8 @@ use crate::endpoint::{
 use crate::error::TunnelError;
 use crate::identity::{DeviceIdentity, TransportPolicy, parse_endpoint_id};
 use crate::protocol::{
-    ControlMessage, DeviceTelemetry, STREAM_KIND_ADB_FORWARD, STREAM_KIND_CONTROL, TUNNEL_ALPN,
-    read_control_message, write_control_message,
+    ControlMessage, DeviceTelemetry, STREAM_ERR_LOCAL_ADB_REFUSED, STREAM_KIND_ADB_FORWARD,
+    STREAM_KIND_CONTROL, TUNNEL_ALPN, read_control_message, write_control_message,
 };
 
 /// Configuration for running the POCO F7 side tunnel server.
@@ -60,12 +61,104 @@ pub struct PhoneServerStatus {
     pub adb_port: u16,
 }
 
+/// Shared non-destructive ADB state so heartbeats and UI polls never kick active `adbd` sessions.
+struct AdbForwardState {
+    adb_port: u16,
+    active_streams: AtomicUsize,
+    local_adb_ready: AtomicBool,
+    telemetry: RwLock<DeviceTelemetry>,
+    telemetry_tx: broadcast::Sender<DeviceTelemetry>,
+}
+
+impl AdbForwardState {
+    fn new(adb_port: u16, initial_telemetry: DeviceTelemetry) -> Self {
+        let initial_ready = initial_telemetry.local_adb_ready;
+        let (telemetry_tx, _) = broadcast::channel(16);
+        Self {
+            adb_port,
+            active_streams: AtomicUsize::new(0),
+            local_adb_ready: AtomicBool::new(initial_ready),
+            telemetry: RwLock::new(initial_telemetry),
+            telemetry_tx,
+        }
+    }
+
+    fn is_local_adb_ready(&self) -> bool {
+        self.active_streams.load(Ordering::Acquire) > 0
+            || self.local_adb_ready.load(Ordering::Acquire)
+    }
+
+    fn set_local_adb_ready(&self, ready: bool) {
+        let prev = self.local_adb_ready.swap(ready, Ordering::AcqRel);
+        let effective = self.is_local_adb_ready();
+        let snapshot = if let Ok(mut guard) = self.telemetry.write() {
+            guard.adb_port = self.adb_port;
+            guard.local_adb_ready = effective;
+            guard.clone()
+        } else {
+            return;
+        };
+        if prev != ready {
+            let _ = self.telemetry_tx.send(snapshot);
+        }
+    }
+
+    fn update_telemetry(&self, mut next: DeviceTelemetry) {
+        next.adb_port = self.adb_port;
+        // Never allow background Android status updates to overwrite an active or confirmed
+        // `local_adb_ready = true` back to `false` without an explicit probe/connect failure.
+        let effective_ready = if self.active_streams.load(Ordering::Acquire) > 0 {
+            true
+        } else if next.local_adb_ready {
+            self.local_adb_ready.store(true, Ordering::Release);
+            true
+        } else {
+            self.local_adb_ready.load(Ordering::Acquire)
+        };
+        next.local_adb_ready = effective_ready;
+        if let Ok(mut guard) = self.telemetry.write() {
+            *guard = next;
+        }
+    }
+
+    fn snapshot_telemetry(&self) -> DeviceTelemetry {
+        let mut current = self
+            .telemetry
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        current.adb_port = self.adb_port;
+        current.local_adb_ready = self.is_local_adb_ready();
+        current
+    }
+
+    /// Probes local `adbd` safely: skips TCP connect entirely while any ADB tunnel stream is active
+    /// so Android's single-client TCP `adbd` transport is never kicked.
+    async fn probe_local_adb_safe(&self) -> bool {
+        if self.active_streams.load(Ordering::Acquire) > 0 {
+            self.set_local_adb_ready(true);
+            return true;
+        }
+        let ready = probe_local_adb(self.adb_port).await;
+        self.set_local_adb_ready(ready);
+        ready
+    }
+}
+
+struct ActiveStreamGuard(Arc<AdbForwardState>);
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.active_streams.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Live server instance running inside the Android foreground service (or Rust tests).
 pub struct PhoneTunnelServer {
     endpoint: Endpoint,
     allowlist: PeerAllowlist,
     local_adb_port: u16,
-    telemetry: Arc<RwLock<DeviceTelemetry>>,
+    adb_state: Arc<AdbForwardState>,
     active_connections: Arc<Mutex<Vec<Connection>>>,
     emergency_tx: broadcast::Sender<String>,
     shutdown: Arc<Notify>,
@@ -129,16 +222,23 @@ impl PhoneTunnelServer {
 
         let mut initial_telemetry = config.initial_telemetry;
         initial_telemetry.adb_port = config.local_adb_port;
-        initial_telemetry.local_adb_ready = probe_local_adb(config.local_adb_port).await;
+        // Run a single startup probe only if the caller did not already confirm readiness
+        // non-destructively (e.g. via Android system property).
+        if !initial_telemetry.local_adb_ready {
+            initial_telemetry.local_adb_ready = probe_local_adb(config.local_adb_port).await;
+        }
 
-        let telemetry = Arc::new(RwLock::new(initial_telemetry));
+        let adb_state = Arc::new(AdbForwardState::new(
+            config.local_adb_port,
+            initial_telemetry,
+        ));
         let active_connections: Arc<Mutex<Vec<Connection>>> = Arc::new(Mutex::new(Vec::new()));
         let (emergency_tx, _) = broadcast::channel::<String>(8);
         let shutdown = Arc::new(Notify::new());
 
         let ep_clone = endpoint.clone();
         let allowlist_clone = allowlist.clone();
-        let telemetry_clone = telemetry.clone();
+        let adb_state_clone = adb_state.clone();
         let active_clone = active_connections.clone();
         let emergency_clone = emergency_tx.clone();
         let shutdown_clone = shutdown.clone();
@@ -162,7 +262,7 @@ impl PhoneTunnelServer {
                             break;
                         };
                         let allowlist_inner = allowlist_clone.clone();
-                        let telemetry_inner = telemetry_clone.clone();
+                        let adb_state_inner = adb_state_clone.clone();
                         let active_inner = active_clone.clone();
                         let emergency_rx = emergency_clone.subscribe();
 
@@ -196,7 +296,7 @@ impl PhoneTunnelServer {
                                 guard.push(conn.clone());
                             }
 
-                            handle_pc_connection(conn.clone(), adb_port, telemetry_inner, emergency_rx).await;
+                            handle_pc_connection(conn.clone(), adb_state_inner, emergency_rx).await;
 
                             let mut guard = active_inner.lock().await;
                             guard.retain(|c| c.stable_id() != conn.stable_id());
@@ -211,7 +311,7 @@ impl PhoneTunnelServer {
             endpoint,
             allowlist,
             local_adb_port: config.local_adb_port,
-            telemetry,
+            adb_state,
             active_connections,
             emergency_tx,
             shutdown,
@@ -255,11 +355,13 @@ impl PhoneTunnelServer {
     }
 
     /// Updates live phone telemetry (battery, 5G/4G network type, HyperOS metadata).
-    pub fn update_telemetry(&self, mut next: DeviceTelemetry) {
-        next.adb_port = self.local_adb_port;
-        if let Ok(mut guard) = self.telemetry.write() {
-            *guard = next;
-        }
+    pub fn update_telemetry(&self, next: DeviceTelemetry) {
+        self.adb_state.update_telemetry(next);
+    }
+
+    /// Performs a one-shot safe check of local `adbd` readiness (never probes while ADB is active).
+    pub async fn probe_local_adb_now(&self) -> bool {
+        self.adb_state.probe_local_adb_safe().await
     }
 
     /// Immediately terminates all active PC remote control sessions (Emergency Disconnect button).
@@ -273,12 +375,9 @@ impl PhoneTunnelServer {
         }
     }
 
-    /// Computes a current status snapshot for the Android companion UI.
+    /// Computes a current status snapshot for the Android companion UI without probing `adbd`.
     pub async fn status(&self) -> PhoneServerStatus {
-        let local_adb_ready = probe_local_adb(self.local_adb_port).await;
-        if let Ok(mut guard) = self.telemetry.write() {
-            guard.local_adb_ready = local_adb_ready;
-        }
+        let local_adb_ready = self.adb_state.is_local_adb_ready();
         let guard = self.active_connections.lock().await;
         let active: Vec<&Connection> = guard
             .iter()
@@ -308,8 +407,7 @@ impl PhoneTunnelServer {
 
 async fn handle_pc_connection(
     conn: Connection,
-    adb_port: u16,
-    telemetry: Arc<RwLock<DeviceTelemetry>>,
+    adb_state: Arc<AdbForwardState>,
     mut emergency_rx: broadcast::Receiver<String>,
 ) {
     loop {
@@ -323,7 +421,7 @@ async fn handle_pc_connection(
             bi = conn.accept_bi() => {
                 match bi {
                     Ok((send, mut recv)) => {
-                        let telemetry_clone = telemetry.clone();
+                        let adb_state_clone = adb_state.clone();
                         let emergency_sub = emergency_rx.resubscribe();
                         tokio::spawn(async move {
                             let mut kind = [0u8; 1];
@@ -333,10 +431,10 @@ async fn handle_pc_connection(
                             }
                             match kind[0] {
                                 STREAM_KIND_ADB_FORWARD => {
-                                    handle_adb_forward_stream(send, recv, adb_port).await;
+                                    handle_adb_forward_stream(send, recv, adb_state_clone).await;
                                 }
                                 STREAM_KIND_CONTROL => {
-                                    handle_control_stream(send, recv, adb_port, telemetry_clone, emergency_sub).await;
+                                    handle_control_stream(send, recv, adb_state_clone, emergency_sub).await;
                                 }
                                 unknown => {
                                     warn!(unknown, "Rejected unknown QUIC stream kind");
@@ -354,24 +452,53 @@ async fn handle_pc_connection(
     }
 }
 
+async fn connect_local_adb(port: u16) -> std::io::Result<TcpStream> {
+    // Strictly loopback: never forward to non-localhost addresses.
+    let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+    match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(v4)).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Err(v4_err)) => {
+            // Fallback to IPv6 loopback `[::1]` in case Android 17 / HyperOS binds IPv6-only.
+            let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+            match tokio::time::timeout(Duration::from_millis(600), TcpStream::connect(v6)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                _ => return Err(v4_err),
+            }
+        }
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out connecting to phone loopback adbd",
+            ));
+        }
+    }
+}
+
 async fn handle_adb_forward_stream(
     mut quic_send: SendStream,
     mut quic_recv: RecvStream,
-    adb_port: u16,
+    adb_state: Arc<AdbForwardState>,
 ) {
-    // Strictly loopback: never forward to non-localhost addresses.
-    let target = SocketAddr::from(([127, 0, 0, 1], adb_port));
-    let tcp_stream = match TcpStream::connect(target).await {
+    let adb_port = adb_state.adb_port;
+    let tcp_stream = match connect_local_adb(adb_port).await {
         Ok(s) => {
             let _ = s.set_nodelay(true);
             s
         }
         Err(err) => {
-            warn!(%target, %err, "Failed connecting to local adbd on phone loopback");
-            let _ = quic_send.finish();
+            warn!(adb_port, %err, "Failed connecting to local adbd on phone loopback");
+            if adb_state.active_streams.load(Ordering::Acquire) == 0 {
+                adb_state.set_local_adb_ready(false);
+            }
+            let _ = quic_send.reset(STREAM_ERR_LOCAL_ADB_REFUSED.into());
+            let _ = quic_recv.stop(STREAM_ERR_LOCAL_ADB_REFUSED.into());
             return;
         }
     };
+
+    adb_state.active_streams.fetch_add(1, Ordering::AcqRel);
+    let _active_guard = ActiveStreamGuard(adb_state.clone());
+    adb_state.set_local_adb_ready(true);
 
     let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
 
@@ -387,16 +514,29 @@ async fn handle_adb_forward_stream(
         res
     };
 
-    let _ = tokio::join!(pc_to_adbd, adbd_to_pc);
+    tokio::pin!(pc_to_adbd);
+    tokio::pin!(adbd_to_pc);
+
+    tokio::select! {
+        _ = &mut pc_to_adbd => {
+            // Client closed write half (possibly half-close): allow remaining adbd reply bytes to drain.
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut adbd_to_pc).await;
+        }
+        _ = &mut adbd_to_pc => {
+            // Local adbd closed the transport: briefly allow PC EOF to arrive, then drop
+            // `pc_to_adbd` & `quic_recv` cleanly (which sends STOP_SENDING and releases the guard).
+            let _ = tokio::time::timeout(Duration::from_millis(150), &mut pc_to_adbd).await;
+        }
+    }
 }
 
 async fn handle_control_stream(
     mut quic_send: SendStream,
     mut quic_recv: RecvStream,
-    adb_port: u16,
-    telemetry: Arc<RwLock<DeviceTelemetry>>,
+    adb_state: Arc<AdbForwardState>,
     mut emergency_rx: broadcast::Receiver<String>,
 ) {
+    let mut telemetry_rx = adb_state.telemetry_tx.subscribe();
     loop {
         tokio::select! {
             Ok(reason) = emergency_rx.recv() => {
@@ -405,19 +545,19 @@ async fn handle_control_stream(
                 let _ = quic_send.finish();
                 break;
             }
+            Ok(snapshot) = telemetry_rx.recv() => {
+                let push = ControlMessage::TelemetryPush { telemetry: snapshot };
+                if let Err(err) = write_control_message(&mut quic_send, &push).await {
+                    debug!(%err, "failed pushing telemetry update");
+                    break;
+                }
+            }
             msg_res = read_control_message(&mut quic_recv) => {
                 match msg_res {
                     Ok(Some(ControlMessage::Ping { seq, sent_at_ms })) => {
-                        let local_adb_ready = probe_local_adb(adb_port).await;
-                        let snapshot = {
-                            let mut current = telemetry
-                                .read()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            current.adb_port = adb_port;
-                            current.local_adb_ready = local_adb_ready;
-                            current
-                        };
+                        // Never call `probe_local_adb` during heartbeat pings; use cached state
+                        // so active `adbd` sessions are never disrupted.
+                        let snapshot = adb_state.snapshot_telemetry();
                         let pong = ControlMessage::Pong {
                             seq,
                             sent_at_ms,
@@ -440,10 +580,19 @@ async fn handle_control_stream(
     }
 }
 
-/// Checks whether local `adbd` is accepting loopback TCP connections on `127.0.0.1:<port>`.
+/// Checks whether local `adbd` is accepting loopback TCP connections on `127.0.0.1:<port>` (or `[::1]:<port>`).
+/// Only invoke on startup or explicit user action when no ADB tunnel stream is active.
 pub async fn probe_local_adb(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    tokio::time::timeout(Duration::from_millis(350), TcpStream::connect(addr))
+    let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+    if tokio::time::timeout(Duration::from_millis(350), TcpStream::connect(v4))
+        .await
+        .map(|res| res.is_ok())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(v6))
         .await
         .map(|res| res.is_ok())
         .unwrap_or(false)

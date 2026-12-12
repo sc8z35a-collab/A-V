@@ -8,7 +8,7 @@ param(
     [ValidateSet("win64", "winarm64")]
     [string]$Arch = "win64",
 
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.1.2",
 
     [switch]$SkipBinaryFetch
 )

@@ -161,29 +161,36 @@ impl AndroidTunnelService {
         });
     }
 
-    /// Returns the live status of the phone tunnel server.
+    /// Returns the live status of the phone tunnel server (non-destructive; never probes `adbd`).
     pub fn get_status(&self, fallback_endpoint_id: String, adb_port: u16) -> PhoneServerStatus {
         self.runtime.block_on(async {
             let guard = self.server.lock().await;
             if let Some(srv) = guard.as_ref() {
                 srv.status().await
             } else {
-                let local_adb_ready = probe_local_adb(adb_port).await;
                 PhoneServerStatus {
                     is_running: false,
                     endpoint_id: fallback_endpoint_id,
                     home_relay_url: None,
                     active_pc_sessions: 0,
                     connected_pc_id: None,
-                    local_adb_ready,
+                    local_adb_ready: false,
                     adb_port,
                 }
             }
         })
     }
 
-    /// Probes whether local `adbd` on `127.0.0.1:<adb_port>` is currently reachable.
+    /// Performs a safe one-shot check of local `adbd` on `127.0.0.1:<adb_port>`.
+    /// If the tunnel server is running with an active ADB stream, returns `true` without probing TCP.
     pub fn check_local_adb_ready(&self, adb_port: u16) -> bool {
-        self.runtime.block_on(probe_local_adb(adb_port))
+        self.runtime.block_on(async {
+            let guard = self.server.lock().await;
+            if let Some(srv) = guard.as_ref() {
+                srv.probe_local_adb_now().await
+            } else {
+                probe_local_adb(adb_port).await
+            }
+        })
     }
 }

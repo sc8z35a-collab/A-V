@@ -74,18 +74,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn end_to_end_strict_relay_only_adb_tunnel_and_zero_trust_rejection() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         // 1. Spin up a completely offline local iroh relay server.
         let (relay_map, relay_url, _relay_guard) = iroh::test_utils::run_relay_server()
             .await
             .expect("spawn offline relay");
 
-        // 2. Spin up a mock loopback `adbd` TCP echo server on the "phone".
+        // 2. Spin up a mock loopback `adbd` TCP echo server on the "phone" and count connections.
+        let accepted_count = Arc::new(AtomicUsize::new(0));
+        let accepted_count_clone = accepted_count.clone();
         let mock_adb_listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock adbd");
         let mock_adb_port = mock_adb_listener.local_addr().unwrap().port();
         let mock_adb_task = tokio::spawn(async move {
             while let Ok((mut sock, _)) = mock_adb_listener.accept().await {
+                accepted_count_clone.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     loop {
@@ -159,7 +165,7 @@ mod tests {
                 custom_relay_url: None,
                 transport_policy: TransportPolicy::StrictRelayOnly,
                 local_adb_port: 0,
-                heartbeat_interval: Duration::from_millis(200),
+                heartbeat_interval: Duration::from_millis(120),
             },
             relay_map,
         )
@@ -169,7 +175,9 @@ mod tests {
         // Confirm proxy bound strictly on 127.0.0.1 loopback.
         assert!(pc_client.local_proxy_addr().ip().is_loopback());
 
-        // 6. Verify bidirectional ADB stream forwarding over encrypted QUIC relay tunnel.
+        // 6. Verify bidirectional ADB stream forwarding over encrypted QUIC relay tunnel
+        //    AND confirm multiple heartbeats / status() / probe_local_adb_now() NEVER open
+        //    extra TCP probe connections to mock `adbd` while the ADB stream is live!
         let mut adb_conn = tokio::net::TcpStream::connect(pc_client.local_proxy_addr())
             .await
             .expect("connect local loopback proxy");
@@ -178,10 +186,26 @@ mod tests {
         let mut echoed = vec![0u8; payload.len()];
         adb_conn.read_exact(&mut echoed).await.expect("read echo");
         assert_eq!(echoed, payload);
+
+        // Keep `adb_conn` open across multiple heartbeat pings + status polls + safe probes.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let _ = phone_server.status().await;
+        assert!(phone_server.probe_local_adb_now().await);
+        assert_eq!(
+            accepted_count.load(Ordering::SeqCst),
+            1,
+            "Heartbeats and status checks must NEVER open extra TCP probes while ADB is active"
+        );
+
+        // Verify the live ADB stream is still completely intact after heartbeats.
+        let payload2 = b"OPEN:shell:getprop ro.mi.os.version.name";
+        adb_conn.write_all(payload2).await.expect("write second payload");
+        let mut echoed2 = vec![0u8; payload2.len()];
+        adb_conn.read_exact(&mut echoed2).await.expect("read second echo");
+        assert_eq!(echoed2, payload2);
         drop(adb_conn);
 
         // 7. Verify heartbeat telemetry arrived from POCO F7.
-        tokio::time::sleep(Duration::from_millis(450)).await;
         let status = pc_client.status();
         assert_eq!(status.state, "connected");
         let telemetry = status.telemetry.expect("telemetry received via Pong");
@@ -200,5 +224,76 @@ mod tests {
         pc_client.shutdown().await;
         phone_server.shutdown().await;
         mock_adb_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refused_local_adbd_updates_client_telemetry_immediately() {
+        let (relay_map, relay_url, _relay_guard) = iroh::test_utils::run_relay_server()
+            .await
+            .expect("spawn offline relay");
+
+        // Obtain an unused localhost port where no adbd is listening.
+        let ephemeral = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_adb_port = ephemeral.local_addr().unwrap().port();
+        drop(ephemeral);
+
+        let pc_identity = DeviceIdentity::generate();
+        let phone_identity = DeviceIdentity::generate();
+
+        let phone_server = PhoneTunnelServer::start_isolated(
+            PhoneServerConfig {
+                identity: phone_identity.clone(),
+                allowed_pc_ids: vec![pc_identity.endpoint_id_string()],
+                local_adb_port: closed_adb_port,
+                custom_relay_url: None,
+                transport_policy: TransportPolicy::StrictRelayOnly,
+                initial_telemetry: DeviceTelemetry {
+                    // Simulate stale cached `true` before adbd stopped.
+                    local_adb_ready: true,
+                    adb_port: closed_adb_port,
+                    ..DeviceTelemetry::default()
+                },
+            },
+            relay_map.clone(),
+        )
+        .await
+        .expect("start phone server");
+
+        let pc_client = PcTunnelClient::connect_isolated(
+            PcTunnelConfig {
+                identity: pc_identity,
+                target_phone_id: phone_identity.endpoint_id_string(),
+                target_relay_url: Some(relay_url.to_string()),
+                custom_relay_url: None,
+                transport_policy: TransportPolicy::StrictRelayOnly,
+                local_adb_port: 0,
+                heartbeat_interval: Duration::from_secs(5),
+            },
+            relay_map,
+        )
+        .await
+        .expect("connect trusted PC client");
+
+        // Attempt an ADB stream through the loopback proxy; phone should refuse and flip telemetry to false.
+        let mut adb_conn = tokio::net::TcpStream::connect(pc_client.local_proxy_addr())
+            .await
+            .expect("connect local loopback proxy");
+        let _ = adb_conn.write_all(b"CNXN").await;
+        let mut buf = [0u8; 16];
+        let n = adb_conn.read(&mut buf).await.unwrap_or(0);
+        assert_eq!(n, 0, "stream should close when phone adbd refuses connection");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let tel = pc_client
+            .status()
+            .telemetry
+            .expect("telemetry present after refusal");
+        assert!(
+            !tel.local_adb_ready,
+            "local_adb_ready should flip to false immediately on adbd refusal"
+        );
+
+        pc_client.shutdown().await;
+        phone_server.shutdown().await;
     }
 }
