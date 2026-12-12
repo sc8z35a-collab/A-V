@@ -15,7 +15,7 @@ use tunnel_core::{
 use crate::binaries::{EnvironmentDiagnostics, collect_diagnostics, resolve_binaries};
 use crate::scrcpy_runner::{
     ManagedScrcpyProcess, ScrcpySessionStatus, adb_connect_loopback, adb_disconnect_loopback,
-    adb_enable_tcpip_via_usb, adb_enable_tcpip_via_wifi,
+    adb_enable_tcpip_via_usb, adb_enable_tcpip_via_wifi, adb_send_keyevent,
 };
 use crate::storage::{AppSettings, InputMode, PairedPhone, PersistedConfig, PortableStorage};
 
@@ -407,7 +407,7 @@ pub async fn launch_scrcpy(
             state.storage.adb_home_dir(),
             &proxy_addr,
             &settings,
-            move |line, is_hyperos_err| {
+            move |line, is_hyperos_err, is_uhid_err| {
                 let logs_inner = logs_arc.clone();
                 let app_inner = app_for_log.clone();
                 let line_clone = line.clone();
@@ -421,6 +421,9 @@ pub async fn launch_scrcpy(
                     if is_hyperos_err {
                         let _ = app_inner.emit("hyperos-inject-error", &line_clone);
                     }
+                    if is_uhid_err {
+                        let _ = app_inner.emit("uhid-input-error", &line_clone);
+                    }
                 });
             },
             move |updated_status| {
@@ -431,6 +434,35 @@ pub async fn launch_scrcpy(
 
     let _ = app.emit("scrcpy-status", &status);
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn send_remote_key(
+    state: State<'_, AppState>,
+    keycode: u16,
+) -> Result<String, String> {
+    let proxy_addr = {
+        let guard = state.tunnel.lock().await;
+        let client = guard.as_ref().ok_or_else(|| {
+            "先に POCO F7 への暗号化トンネルを接続してください".to_string()
+        })?;
+        client.local_proxy_addr().to_string()
+    };
+    let bins = resolve_binaries();
+    let adb_path = bins.adb_path.ok_or_else(|| {
+        "adb (Platform-Tools 37.x) が見つかりません。bin/ フォルダを確認してください".to_string()
+    })?;
+    let enable_mdns = state.config.lock().await.settings.enable_adb_mdns;
+    let res = adb_send_keyevent(
+        &adb_path,
+        state.storage.adb_home_dir(),
+        enable_mdns,
+        &proxy_addr,
+        keycode,
+    )
+    .await?;
+    state.push_log(format!("[remote] {res}")).await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -498,10 +530,15 @@ pub async fn enable_phone_adb_wifi(
 }
 
 #[tauri::command]
-pub async fn stop_scrcpy(state: State<'_, AppState>) -> Result<ScrcpySessionStatus, String> {
+pub async fn stop_scrcpy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ScrcpySessionStatus, String> {
     state.scrcpy.stop().await;
     state
         .push_log("[scrcpy] Mirroring session stopped".to_string())
         .await;
-    Ok(state.scrcpy.status().await)
+    let st = state.scrcpy.status().await;
+    let _ = app.emit("scrcpy-status", &st);
+    Ok(st)
 }

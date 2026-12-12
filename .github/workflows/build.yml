@@ -73,15 +73,15 @@ jobs:
       - name: Build Portable ZIP (bundles verified scrcpy v5.1 + adb 37.0.4)
         shell: pwsh
         run: |
-          ./scripts/build-portable-zip.ps1 -Arch win64 -Version 0.1.3
+          ./scripts/build-portable-zip.ps1 -Arch win64 -Version 0.1.4
 
       - name: Upload Windows 11 Portable ZIP Artifact
         uses: actions/upload-artifact@v7
         with:
           name: poco-remote-win11-portable-x64
           path: |
-            dist-portable/POCO-Remote-v0.1.3-win64-portable.zip
-            dist-portable/POCO-Remote-v0.1.3-win64-portable.zip.sha256
+            dist-portable/POCO-Remote-v0.1.4-win64-portable.zip
+            dist-portable/POCO-Remote-v0.1.4-win64-portable.zip.sha256
 
   build-android-companion:
     name: Build POCO F7 Companion APK (Android 17 / API 37)

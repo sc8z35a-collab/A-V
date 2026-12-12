@@ -12,8 +12,8 @@ android {
         applicationId = "dev.pocoremote.companion"
         minSdk = 31
         targetSdk = 37
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.4"
 
         ndk {
             // POCO F7 (Snapdragon 8s Gen 4) runs 64-bit ARMv8-A

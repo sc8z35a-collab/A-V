@@ -20,6 +20,7 @@ pub struct ScrcpySessionStatus {
     pub serial: Option<String>,
     pub input_mode: InputMode,
     pub hyperos_inject_error_detected: bool,
+    pub uhid_error_detected: bool,
     pub last_args: Vec<String>,
 }
 
@@ -28,8 +29,9 @@ impl Default for ScrcpySessionStatus {
         Self {
             running: false,
             serial: None,
-            input_mode: InputMode::Uhid,
+            input_mode: InputMode::SdkTouch,
             hyperos_inject_error_detected: false,
+            uhid_error_detected: false,
             last_args: Vec::new(),
         }
     }
@@ -64,12 +66,19 @@ pub fn build_scrcpy_args(serial: &str, settings: &AppSettings) -> Vec<String> {
         args.push(format!("--video-bit-rate={bit_rate_mbps}M"));
     }
 
+    // Request short 2-second keyframe interval for quick visual recovery over cellular/relay links.
+    // (scrcpy v5.1 already sets MediaFormat KEY_PRIORITY=0 and KEY_LATENCY=1 internally.)
+    args.push("--video-codec-options=i-frame-interval=2".to_string());
+
     // scrcpy v5.1 enables GPU hardware decoding (`--hwdec=auto`) by default; disable explicitly if unchecked.
     if !settings.hardware_decoding {
         args.push("--hwdec=disabled".to_string());
     }
 
-    // HyperOS 4 input handling: UHID bypasses Xiaomi's INJECT_EVENTS ("USB debugging (Security settings)") lock.
+    // HyperOS 4 input handling:
+    // - SdkTouch: direct 1:1 click/swipe (requires "USB debugging (Security settings)" ON on HyperOS 4);
+    //   `--no-mouse-hover` avoids spamming hundreds of hover packets over the tunnel.
+    // - Uhid: kernel `/dev/uhid` relative mouse/keyboard (works without Security Settings toggle).
     match settings.input_mode {
         InputMode::Uhid => {
             args.push("--mouse=uhid".to_string());
@@ -78,6 +87,7 @@ pub fn build_scrcpy_args(serial: &str, settings: &AppSettings) -> Vec<String> {
         InputMode::SdkTouch => {
             args.push("--mouse=sdk".to_string());
             args.push("--keyboard=sdk".to_string());
+            args.push("--no-mouse-hover".to_string());
         }
     }
 
@@ -106,10 +116,11 @@ pub fn build_scrcpy_args(serial: &str, settings: &AppSettings) -> Vec<String> {
 
 fn resolve_video_params(settings: &AppSettings) -> (VideoCodec, u16, u16, u16) {
     match settings.video_preset {
-        VideoPreset::MobileLowLatency => (VideoCodec::H265, 1280, 60, 3),
-        VideoPreset::MobileBalanced => (VideoCodec::H265, 1600, 60, 6),
-        VideoPreset::PocoF7HighRefresh120 => (VideoCodec::H265, 1920, 120, 12),
-        VideoPreset::Av1DataSaver => (VideoCodec::Av1, 1280, 60, 2),
+        VideoPreset::ZeroLag => (VideoCodec::H264, 960, 60, 2),
+        VideoPreset::MobileLowLatency => (VideoCodec::H264, 1280, 60, 3),
+        VideoPreset::MobileBalanced => (VideoCodec::H264, 1440, 60, 4),
+        VideoPreset::PocoF7HighRefresh120 => (VideoCodec::H265, 1600, 120, 8),
+        VideoPreset::Av1DataSaver => (VideoCodec::Av1, 1080, 60, 2),
         VideoPreset::Custom => (
             settings.video_codec,
             settings.max_size,
@@ -464,11 +475,60 @@ pub async fn adb_enable_tcpip_via_wifi(
     ))
 }
 
+/// Sends an Android hardware keyevent (`HOME=3`, `BACK=4`, `POWER=26`, `VOL+=24`, `VOL-=25`, `APP_SWITCH=187`)
+/// over the encrypted loopback ADB tunnel and surfaces Xiaomi `INJECT_EVENTS` blocks immediately.
+pub async fn adb_send_keyevent(
+    adb_path: &Path,
+    adb_home: &Path,
+    enable_adb_mdns: bool,
+    loopback_addr: &str,
+    keycode: u16,
+) -> Result<String, String> {
+    let mut cmd = Command::new(adb_path);
+    cmd.args(["-s", loopback_addr, "shell", "input", "keyevent", &keycode.to_string()]);
+    configure_portable_env(&mut cmd, adb_home, enable_adb_mdns);
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| format!("キー送信の実行に失敗しました: {e}"))?;
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
+    .trim()
+    .to_string();
+
+    if is_hyperos_inject_events_error(&combined) || combined.contains("SecurityException") {
+        return Err(
+            "HYPEROS_SECURITY_LOCK: POCO F7 の開発者向けオプション「USB デバッグ（セキュリティ設定）」が OFF のため、直接タッチ・キー入力がブロックされています。POCO F7 で「USB デバッグ（セキュリティ設定）」を ON にすると直接クリック操作が有効になります（または「仮想マウス操作 (UHID)」で操作してください）。"
+                .to_string(),
+        );
+    }
+
+    if !out.status.success() {
+        return Err(format!("キー送信に失敗しました ({combined})"));
+    }
+
+    Ok(format!("キー入力 (keycode={keycode}) を送信しました"))
+}
+
 /// Checks if a scrcpy log line indicates Xiaomi HyperOS `INJECT_EVENTS` input blocking.
 pub fn is_hyperos_inject_events_error(line: &str) -> bool {
     line.contains("INJECT_EVENTS")
         || line.contains("USB debugging (Security Settings)")
         || line.contains("Injecting input events requires")
+}
+
+/// Checks if a scrcpy log line indicates `/dev/uhid` virtual input permission or init failure.
+pub fn is_uhid_input_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("/dev/uhid")
+        || (lower.contains("uhid")
+            && (lower.contains("error")
+                || lower.contains("failed")
+                || lower.contains("permission")
+                || lower.contains("denied")))
 }
 
 /// Active child handle wrapper for `scrcpy v5.1`.
@@ -499,7 +559,7 @@ impl ManagedScrcpyProcess {
         on_exit: E,
     ) -> Result<ScrcpySessionStatus, String>
     where
-        F: Fn(String, bool) + Send + Sync + 'static,
+        F: Fn(String, bool, bool) + Send + Sync + 'static,
         E: Fn(ScrcpySessionStatus) + Send + Sync + 'static,
     {
         self.stop().await;
@@ -535,6 +595,7 @@ impl ManagedScrcpyProcess {
             serial: Some(serial.to_string()),
             input_mode: settings.input_mode,
             hyperos_inject_error_detected: false,
+            uhid_error_detected: false,
             last_args: args,
         };
         {
@@ -554,7 +615,7 @@ impl ManagedScrcpyProcess {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(out).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
-                    on_log_out(format!("[scrcpy] {line}"), false);
+                    on_log_out(format!("[scrcpy] {line}"), false, false);
                 }
             });
         }
@@ -564,16 +625,27 @@ impl ManagedScrcpyProcess {
                 let mut reader = BufReader::new(err).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     let is_hyperos_err = is_hyperos_inject_events_error(&line);
-                    if is_hyperos_err {
-                        warn!(%line, "Detected HyperOS INJECT_EVENTS block");
+                    let is_uhid_err = is_uhid_input_error(&line);
+                    if is_hyperos_err || is_uhid_err {
+                        if is_hyperos_err {
+                            warn!(%line, "Detected HyperOS INJECT_EVENTS block");
+                        }
+                        if is_uhid_err {
+                            warn!(%line, "Detected UHID virtual input failure");
+                        }
                         let mut s = status_for_err.lock().await;
-                        s.hyperos_inject_error_detected = true;
+                        if is_hyperos_err {
+                            s.hyperos_inject_error_detected = true;
+                        }
+                        if is_uhid_err {
+                            s.uhid_error_detected = true;
+                        }
                     }
                     {
                         let mut last = last_stderr_err.lock().await;
                         *last = Some(line.clone());
                     }
-                    on_log_err(format!("[scrcpy:err] {line}"), is_hyperos_err);
+                    on_log_err(format!("[scrcpy:err] {line}"), is_hyperos_err, is_uhid_err);
                 }
             });
         }
@@ -592,7 +664,7 @@ impl ManagedScrcpyProcess {
                         s.clone()
                     };
                     on_exit(updated);
-                    on_log(format!("[scrcpy] process exited with {exit}"), false);
+                    on_log(format!("[scrcpy] process exited with {exit}"), false, false);
                     let detail = last_stderr
                         .lock()
                         .await
@@ -617,7 +689,7 @@ impl ManagedScrcpyProcess {
                 };
                 match proc.try_wait() {
                     Ok(Some(exit)) => {
-                        on_log_exit(format!("[scrcpy] process exited with {exit}"), false);
+                        on_log_exit(format!("[scrcpy] process exited with {exit}"), false, false);
                         *guard = None;
                         let updated = {
                             let mut s = status_arc.lock().await;
@@ -666,7 +738,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scrcpy_args_default_uses_force_adb_forward_h265_and_uhid() {
+    fn scrcpy_args_default_uses_zero_lag_h264_force_adb_forward_and_direct_sdk_touch() {
         let settings = AppSettings::default();
         let args = build_scrcpy_args("127.0.0.1:15555", &settings);
 
@@ -674,38 +746,45 @@ mod tests {
         assert!(args.contains(&"127.0.0.1:15555".to_string()));
         assert!(args.contains(&"--force-adb-forward".to_string()));
         assert!(!args.contains(&"--tunnel-forward".to_string()));
-        assert!(args.contains(&"--video-codec=h265".to_string()));
-        assert!(args.contains(&"--mouse=uhid".to_string()));
-        assert!(args.contains(&"--keyboard=uhid".to_string()));
+        assert!(args.contains(&"--video-codec=h264".to_string()));
+        assert!(args.contains(&"--max-size=960".to_string()));
+        assert!(args.contains(&"--video-bit-rate=2M".to_string()));
+        assert!(args.contains(&"--video-codec-options=i-frame-interval=2".to_string()));
+        assert!(args.contains(&"--mouse=sdk".to_string()));
+        assert!(args.contains(&"--keyboard=sdk".to_string()));
+        assert!(args.contains(&"--no-mouse-hover".to_string()));
         assert!(args.contains(&"--no-audio".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--video-decoder=")));
         assert!(!args.iter().any(|a| a.starts_with("--hwdec=")));
     }
 
     #[test]
-    fn scrcpy_args_android17_virtual_display_and_120hz_preset() {
+    fn scrcpy_args_android17_virtual_display_and_120hz_preset_and_uhid() {
         let mut settings = AppSettings::default();
         settings.video_preset = VideoPreset::PocoF7HighRefresh120;
         settings.virtual_display = true;
         settings.enable_audio = true;
         settings.turn_screen_off = true;
         settings.hardware_decoding = false;
-        settings.input_mode = InputMode::SdkTouch;
+        settings.input_mode = InputMode::Uhid;
 
         let args = build_scrcpy_args("127.0.0.1:15555", &settings);
         assert!(args.contains(&"--force-adb-forward".to_string()));
+        assert!(args.contains(&"--video-codec=h265".to_string()));
         assert!(args.contains(&"--max-fps=120".to_string()));
-        assert!(args.contains(&"--video-bit-rate=12M".to_string()));
+        assert!(args.contains(&"--video-bit-rate=8M".to_string()));
         assert!(args.contains(&"--hwdec=disabled".to_string()));
         assert!(args.contains(&"--new-display=1920x1080/240".to_string()));
         assert!(args.contains(&"--vd-name=PocoRemote".to_string()));
         assert!(args.contains(&"--audio-codec=opus".to_string()));
         assert!(args.contains(&"--turn-screen-off".to_string()));
-        assert!(args.contains(&"--mouse=sdk".to_string()));
+        assert!(args.contains(&"--mouse=uhid".to_string()));
+        assert!(args.contains(&"--keyboard=uhid".to_string()));
+        assert!(!args.contains(&"--no-mouse-hover".to_string()));
     }
 
     #[test]
-    fn detects_hyperos_inject_events_error() {
+    fn detects_hyperos_inject_events_and_uhid_errors() {
         assert!(is_hyperos_inject_events_error(
             "[server] ERROR: Injecting input events requires INJECT_EVENTS permission"
         ));
@@ -713,6 +792,11 @@ mod tests {
             "Make sure you have enabled \"USB debugging (Security Settings)\""
         ));
         assert!(!is_hyperos_inject_events_error("INFO: Texture: 1280x2800"));
+
+        assert!(is_uhid_input_error(
+            "[server] ERROR: Could not open /dev/uhid: EACCES (Permission denied)"
+        ));
+        assert!(!is_uhid_input_error("INFO: UHID keyboard created"));
     }
 
     #[test]

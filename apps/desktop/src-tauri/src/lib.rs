@@ -33,6 +33,7 @@ pub fn run() {
             commands::disconnect_tunnel,
             commands::launch_scrcpy,
             commands::stop_scrcpy,
+            commands::send_remote_key,
             commands::enable_phone_adb_usb,
             commands::enable_phone_adb_wifi,
         ])

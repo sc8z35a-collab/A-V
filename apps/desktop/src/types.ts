@@ -1,6 +1,7 @@
 export type TransportPolicy = "strict_relay_only" | "auto_p2p";
 
 export type VideoPreset =
+  | "zero_lag"
   | "mobile_low_latency"
   | "mobile_balanced"
   | "poco_f7_high_refresh120"
@@ -72,6 +73,7 @@ export interface ScrcpySessionStatus {
   serial: string | null;
   input_mode: InputMode;
   hyperos_inject_error_detected: boolean;
+  uhid_error_detected: boolean;
   last_args: string[];
 }
 

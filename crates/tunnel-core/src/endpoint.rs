@@ -2,14 +2,29 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, VarInt, presets};
+use iroh::endpoint::{
+    AfterHandshakeOutcome, Connection, EndpointHooks, QuicTransportConfig, VarInt, presets,
+};
 use iroh::{Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::error::TunnelError;
 use crate::identity::TransportPolicy;
+
+/// Builds a real-time low-latency QUIC transport config that prevents multi-second video bufferbloat
+/// across cellular / relay links while still sustaining >20 Mbps over direct P2P paths.
+fn low_latency_quic_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(128 * 1024))
+        .receive_window(VarInt::from_u32(256 * 1024))
+        .send_window(192 * 1024)
+        .initial_rtt(Duration::from_millis(40))
+        .keep_alive_interval(Duration::from_secs(5))
+        .build()
+}
 
 /// Shared mutable allowlist of trusted remote peer [`EndpointId`]s.
 /// Connections from peers absent from this list are rejected immediately after the TLS handshake.
@@ -100,7 +115,8 @@ pub struct EndpointOptions {
 pub async fn build_endpoint(opts: EndpointOptions) -> Result<Endpoint, TunnelError> {
     let mut builder = Endpoint::builder(presets::N0)
         .secret_key(opts.secret_key)
-        .alpns(opts.alpns);
+        .alpns(opts.alpns)
+        .transport_config(low_latency_quic_config());
 
     if opts.transport_policy == TransportPolicy::StrictRelayOnly {
         // Critical for Windows 11 non-admin guarantee: do not open external UDP sockets.
@@ -139,7 +155,8 @@ pub async fn build_isolated_endpoint(
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret_key)
         .relay_mode(RelayMode::Custom(relay_map))
-        .alpns(alpns);
+        .alpns(alpns)
+        .transport_config(low_latency_quic_config());
 
     #[cfg(test)]
     {

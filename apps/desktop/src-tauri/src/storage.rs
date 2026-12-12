@@ -11,13 +11,15 @@ use tunnel_core::{DeviceIdentity, TransportPolicy};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoPreset {
-    /// 720p / 60fps / 3 Mbps HEVC — lowest latency & stable on 4G/5G cellular.
+    /// 960px / 60fps / 2 Mbps H.264 — zero-bufferbloat ultra-low latency for responsive remote control.
+    ZeroLag,
+    /// 1280px / 60fps / 3 Mbps H.264 — low-latency HD on 4G/5G cellular or relay.
     MobileLowLatency,
-    /// 1600px / 60fps / 6 Mbps HEVC — crisp balanced daily remote control.
+    /// 1440px / 60fps / 4 Mbps H.264 — crisp balanced daily remote control.
     MobileBalanced,
-    /// 1920px / 120fps / 12 Mbps HEVC — leverages POCO F7 120Hz OLED & strong 5G/Wi-Fi.
+    /// 1600px / 120fps / 8 Mbps HEVC — leverages POCO F7 120Hz OLED & direct P2P / strong 5G.
     PocoF7HighRefresh120,
-    /// 1280px / 60fps / 2 Mbps AV1 — minimum cellular data consumption using Snapdragon 8s Gen 4 AV1 encoder.
+    /// 1080px / 60fps / 2 Mbps AV1 — minimum cellular data consumption using Snapdragon 8s Gen 4 AV1 encoder.
     Av1DataSaver,
     /// User-customized codec / resolution / FPS / bitrate.
     Custom,
@@ -25,7 +27,7 @@ pub enum VideoPreset {
 
 impl Default for VideoPreset {
     fn default() -> Self {
-        Self::MobileBalanced
+        Self::ZeroLag
     }
 }
 
@@ -40,7 +42,7 @@ pub enum VideoCodec {
 
 impl Default for VideoCodec {
     fn default() -> Self {
-        Self::H265
+        Self::H264
     }
 }
 
@@ -49,23 +51,23 @@ impl Default for VideoCodec {
 #[serde(rename_all = "snake_case")]
 pub enum InputMode {
     /// Linux kernel `/dev/uhid` virtual mouse + keyboard (`--mouse=uhid --keyboard=uhid`).
-    /// Works on Xiaomi HyperOS 4 WITHOUT enabling "USB debugging (Security settings)" (no SIM/Xiaomi account required).
+    /// Works on Xiaomi HyperOS 4 WITHOUT enabling "USB debugging (Security settings)" (captures cursor; LAlt releases).
     Uhid,
-    /// Standard Android `INJECT_EVENTS` absolute touch & keyboard.
-    /// Requires "USB debugging (Security settings)" enabled in HyperOS 4 Developer Options.
+    /// Standard Android `INJECT_EVENTS` direct 1:1 absolute touch & keyboard (`--mouse=sdk --keyboard=sdk --no-mouse-hover`).
+    /// Click/swipe directly on the phone screen. Requires "USB debugging (Security settings)" ON on HyperOS 4.
     SdkTouch,
 }
 
 impl Default for InputMode {
     fn default() -> Self {
-        Self::Uhid
+        Self::SdkTouch
     }
 }
 
 /// Persisted settings for the desktop controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
-    /// StrictRelayOnly (zero Windows Firewall UAC prompts) vs AutoP2p.
+    /// StrictRelayOnly (zero Windows Firewall UAC prompts) vs AutoP2p (direct P2P QUIC ultra-low latency).
     pub transport_policy: TransportPolicy,
     /// Optional custom self-hosted iroh relay URL.
     pub custom_relay_url: Option<String>,
@@ -81,7 +83,7 @@ pub struct AppSettings {
     pub video_bit_rate_mbps: u16,
     /// Enable scrcpy v5.x Windows GPU hardware video decoding.
     pub hardware_decoding: bool,
-    /// HyperOS 4 input mode (`uhid` default to bypass INJECT_EVENTS restriction).
+    /// HyperOS 4 input mode (`sdk_touch` direct click or `uhid` virtual cursor).
     pub input_mode: InputMode,
     /// Automatically suggest / recover to UHID when HyperOS INJECT_EVENTS error is detected.
     pub auto_fallback_uhid: bool,
@@ -102,13 +104,13 @@ impl Default for AppSettings {
         Self {
             transport_policy: TransportPolicy::StrictRelayOnly,
             custom_relay_url: None,
-            video_preset: VideoPreset::MobileBalanced,
-            video_codec: VideoCodec::H265,
-            max_size: 1600,
+            video_preset: VideoPreset::ZeroLag,
+            video_codec: VideoCodec::H264,
+            max_size: 960,
             max_fps: 60,
-            video_bit_rate_mbps: 6,
+            video_bit_rate_mbps: 2,
             hardware_decoding: true,
-            input_mode: InputMode::Uhid,
+            input_mode: InputMode::SdkTouch,
             auto_fallback_uhid: true,
             enable_audio: false,
             turn_screen_off: false,
@@ -266,7 +268,8 @@ mod tests {
 
         let mut cfg = storage.load_config();
         assert_eq!(cfg.settings.transport_policy, TransportPolicy::StrictRelayOnly);
-        assert_eq!(cfg.settings.input_mode, InputMode::Uhid);
+        assert_eq!(cfg.settings.input_mode, InputMode::SdkTouch);
+        assert_eq!(cfg.settings.video_preset, VideoPreset::ZeroLag);
         assert!(!cfg.settings.enable_adb_mdns);
 
         cfg.settings.max_fps = 120;

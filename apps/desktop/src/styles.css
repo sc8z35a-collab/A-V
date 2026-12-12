@@ -203,7 +203,7 @@ body {
 
 .main-grid {
   display: grid;
-  grid-template-columns: minmax(320px, 1.05fr) minmax(360px, 1.25fr);
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr);
   gap: 16px;
   align-items: start;
 }
@@ -215,6 +215,7 @@ body {
 }
 
 .card {
+  min-width: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -222,6 +223,18 @@ body {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.btn-sm {
+  padding: 6px 10px;
+  font-size: 0.78rem;
+  border-radius: 8px;
 }
 
 .card-header {

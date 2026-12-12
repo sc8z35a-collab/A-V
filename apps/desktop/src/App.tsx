@@ -24,38 +24,47 @@ const PRESETS: Array<{
   bitrate: number;
 }> = [
   {
+    id: "zero_lag",
+    label: "⚡ ゼロ遅延・操作最優先",
+    desc: "960px / 60fps / 2Mbps H.264（推奨）",
+    codec: "h264",
+    maxSize: 960,
+    fps: 60,
+    bitrate: 2,
+  },
+  {
     id: "mobile_low_latency",
-    label: "4G/5G 超低遅延",
-    desc: "720p / 60fps / 3Mbps HEVC",
-    codec: "h265",
+    label: "4G/5G 低遅延 HD",
+    desc: "1280px / 60fps / 3Mbps H.264",
+    codec: "h264",
     maxSize: 1280,
     fps: 60,
     bitrate: 3,
   },
   {
     id: "mobile_balanced",
-    label: "モバイル標準バランス",
-    desc: "1600px / 60fps / 6Mbps HEVC",
-    codec: "h265",
-    maxSize: 1600,
+    label: "標準バランス",
+    desc: "1440px / 60fps / 4Mbps H.264",
+    codec: "h264",
+    maxSize: 1440,
     fps: 60,
-    bitrate: 6,
+    bitrate: 4,
   },
   {
     id: "poco_f7_high_refresh120",
-    label: "POCO F7 120Hz 高画質",
-    desc: "1920px / 120fps / 12Mbps HEVC",
+    label: "POCO F7 120Hz (直接P2P向け)",
+    desc: "1600px / 120fps / 8Mbps HEVC",
     codec: "h265",
-    maxSize: 1920,
+    maxSize: 1600,
     fps: 120,
-    bitrate: 12,
+    bitrate: 8,
   },
   {
     id: "av1_data_saver",
     label: "AV1 通信量節約",
-    desc: "1280px / 60fps / 2Mbps AV1",
+    desc: "1080px / 60fps / 2Mbps AV1",
     codec: "av1",
-    maxSize: 1280,
+    maxSize: 1080,
     fps: 60,
     bitrate: 2,
   },
@@ -103,6 +112,7 @@ export function App() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [hyperosWarning, setHyperosWarning] = useState<boolean>(false);
+  const [uhidWarning, setUhidWarning] = useState<boolean>(false);
 
   // Native <dialog> modals
   const pairDialogRef = useRef<HTMLDialogElement>(null);
@@ -136,6 +146,9 @@ export function App() {
       setDiag(envDiag);
       if (snapshot.scrcpy_status.hyperos_inject_error_detected) {
         setHyperosWarning(true);
+      }
+      if (snapshot.scrcpy_status.uhid_error_detected) {
+        setUhidWarning(true);
       }
     } catch (err) {
       setErrorBanner(String(err));
@@ -176,6 +189,9 @@ export function App() {
       }),
       listen<string>("hyperos-inject-error", () => {
         setHyperosWarning(true);
+      }),
+      listen<string>("uhid-input-error", () => {
+        setUhidWarning(true);
       }),
     ];
 
@@ -304,10 +320,11 @@ export function App() {
   const handleLaunchScrcpy = async (forceUhid = false) => {
     setBusy("scrcpy");
     setErrorBanner(null);
+    setHyperosWarning(false);
+    setUhidWarning(false);
     try {
       if (forceUhid && appState) {
         await saveSettings({ ...appState.settings, input_mode: "uhid" });
-        setHyperosWarning(false);
       }
       await invoke<ScrcpySessionStatus>("launch_scrcpy", { forceUhid });
       await refreshAll();
@@ -315,6 +332,81 @@ export function App() {
       setErrorBanner(String(err));
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleSwitchInputMode = async (mode: InputMode) => {
+    if (!appState) return;
+    setBusy("scrcpy");
+    setErrorBanner(null);
+    setHyperosWarning(false);
+    setUhidWarning(false);
+    try {
+      await saveSettings({ ...appState.settings, input_mode: mode });
+      if (appState.tunnel_status?.state === "connected") {
+        await invoke<ScrcpySessionStatus>("launch_scrcpy", {
+          forceUhid: mode === "uhid",
+        });
+      }
+      await refreshAll();
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleApplyUltraLowLatency = async () => {
+    if (!appState) return;
+    setBusy("connecting");
+    setErrorBanner(null);
+    setSuccessBanner(null);
+    try {
+      const next: AppSettings = {
+        ...appState.settings,
+        transport_policy: "auto_p2p",
+        video_preset: "zero_lag",
+        video_codec: "h264",
+        max_size: 960,
+        max_fps: 60,
+        video_bit_rate_mbps: 2,
+        enable_audio: false,
+      };
+      await saveSettings(next);
+      const wasConnected = appState.tunnel_status?.state === "connected";
+      const wasScrcpy = appState.scrcpy_status.running;
+      if (wasConnected) {
+        await invoke("disconnect_tunnel");
+        await invoke<PcTunnelStatus>("connect_tunnel", {
+          phoneEndpointId: appState.selected_phone_id ?? null,
+        });
+        if (wasScrcpy) {
+          await invoke<ScrcpySessionStatus>("launch_scrcpy", {
+            forceUhid: next.input_mode === "uhid",
+          });
+        }
+      }
+      setSuccessBanner(
+        "超低遅延モード（直接 P2P QUIC + H.264 / 960px / 2Mbps）を適用しました！"
+      );
+      await refreshAll();
+    } catch (err) {
+      setErrorBanner(String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSendKey = async (keycode: number) => {
+    setErrorBanner(null);
+    try {
+      await invoke<string>("send_remote_key", { keycode });
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("HYPEROS_SECURITY_LOCK")) {
+        setHyperosWarning(true);
+      }
+      setErrorBanner(msg);
     }
   };
 
@@ -379,6 +471,9 @@ export function App() {
     Boolean(errorBanner?.includes("LOCAL_ADB_STOPPED")) ||
     Boolean(errorBanner?.includes("ADB接続に失敗"));
   const isAdbUnauthorized = Boolean(errorBanner?.includes("ADB_UNAUTHORIZED"));
+  const isHyperOsLockError = Boolean(
+    errorBanner?.includes("HYPEROS_SECURITY_LOCK")
+  );
 
   return (
     <div className="app-shell">
@@ -388,7 +483,7 @@ export function App() {
             F7
           </div>
           <div>
-            <h1 className="brand-title">POCO Remote v0.1.3</h1>
+            <h1 className="brand-title">POCO Remote v0.1.4</h1>
             <p className="brand-sub">
               Windows 11 非管理者ポータブル × POCO F7 (HyperOS 4 / Android 17)
             </p>
@@ -398,9 +493,9 @@ export function App() {
         <div className="status-pills">
           <span className="pill pill--ok">UAC ゼロ / 標準ユーザー動作</span>
           {settings?.transport_policy === "strict_relay_only" ? (
-            <span className="pill pill--ok">Firewall 保護 (TLS 443 専用)</span>
+            <span className="pill">TLS 443 リレー専用</span>
           ) : (
-            <span className="pill">Auto P2P QUIC</span>
+            <span className="pill pill--ok">超低遅延 Auto P2P QUIC</span>
           )}
           <span
             className={`pill ${isTunnelConnected ? "pill--ok" : "pill--warn"}`}
@@ -431,9 +526,25 @@ export function App() {
       )}
 
       {errorBanner && (
-        <div className={`alert ${isAdbUnauthorized ? "alert--warn" : "alert--danger"}`} role="alert">
-          <strong>{isAdbUnauthorized ? "端末側の許可が必要です:" : "エラー:"}</strong>{" "}
-          {errorBanner.replace(/^(LOCAL_ADB_STOPPED|ADB_UNAUTHORIZED):\s*/, "")}
+        <div
+          className={`alert ${
+            isAdbUnauthorized || isHyperOsLockError
+              ? "alert--warn"
+              : "alert--danger"
+          }`}
+          role="alert"
+        >
+          <strong>
+            {isAdbUnauthorized
+              ? "端末側の許可が必要です:"
+              : isHyperOsLockError
+                ? "HyperOS 4 の入力設定を確認してください:"
+                : "エラー:"}
+          </strong>{" "}
+          {errorBanner.replace(
+            /^(LOCAL_ADB_STOPPED|ADB_UNAUTHORIZED|HYPEROS_SECURITY_LOCK):\s*/,
+            ""
+          )}
           {isLocalAdbError && (
             <div className="btn-row" style={{ marginTop: 8 }}>
               <button
@@ -462,17 +573,47 @@ export function App() {
 
       {hyperosWarning && (
         <div className="alert alert--warn" role="alert">
-          <strong>HyperOS 4 の入力制限 (INJECT_EVENTS) を検知しました。</strong>{" "}
-          Xiaomi/POCO 端末で「USBデバッグ（セキュリティ設定）」がオフの場合、UHID
-          仮想マウス／キーボードモードへ切り替えると SIM・Xiaomi
-          アカウント不要で操作できます。
+          <strong>
+            HyperOS 4 の入力制限 (INJECT_EVENTS) を検知しました。
+          </strong>{" "}
+          PC から指と同じように直接クリック操作するには、POCO F7 の{" "}
+          <strong>
+            設定 → 追加設定 → 開発者向けオプション →「USB デバッグ（セキュリティ設定）」を ON
+          </strong>{" "}
+          にしてください。設定できない場合は下のボタンで UHID 仮想マウスへ切り替えられます（画面内クリックでスマホに矢印カーソル表示／
+          <code>左 Alt</code> で解除）。
           <div className="btn-row" style={{ marginTop: 8 }}>
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => void handleLaunchScrcpy(true)}
+              onClick={() => void handleSwitchInputMode("uhid")}
             >
-              UHID モードで今すぐ再起動
+              仮想マウス (UHID) で再起動
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleSwitchInputMode("sdk_touch")}
+            >
+              セキュリティ設定を ON にしたので直接タッチで再起動
+            </button>
+          </div>
+        </div>
+      )}
+
+      {uhidWarning && (
+        <div className="alert alert--warn" role="alert">
+          <strong>仮想マウス (UHID) が端末側で拒否されました。</strong>{" "}
+          POCO F7 の開発者向けオプションで{" "}
+          <strong>「USB デバッグ（セキュリティ設定）」を ON</strong>{" "}
+          にして、「直接タッチ操作 (SDK)」へ切り替えてください。
+          <div className="btn-row" style={{ marginTop: 8 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handleSwitchInputMode("sdk_touch")}
+            >
+              直接タッチ操作 (SDK) に切り替えて再起動
             </button>
           </div>
         </div>
@@ -547,6 +688,15 @@ export function App() {
 
           <div className="card-header">
             <h2 className="card-title">2. リモート接続（PC Wi-Fi ↔ スマホ 4G/5G）</h2>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy !== null || !settings}
+              onClick={() => void handleApplyUltraLowLatency()}
+              title="直接 P2P QUIC + H.264 / 960px / 2Mbps へワンクリック最適化"
+            >
+              ⚡ 超低遅延を自動設定
+            </button>
           </div>
 
           <div className="btn-row">
@@ -598,6 +748,105 @@ export function App() {
               </>
             )}
           </div>
+
+          {/* 1-Click PC Control Mode & Quick Remote Keys */}
+          {settings && (
+            <div className="alert">
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  marginBottom: 8,
+                }}
+              >
+                <strong>PC からの操作方式:</strong>
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${
+                      settings.input_mode === "sdk_touch" ? "btn-primary" : ""
+                    }`}
+                    disabled={busy !== null}
+                    onClick={() => void handleSwitchInputMode("sdk_touch")}
+                  >
+                    👆 直接タッチ操作 (推奨)
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${
+                      settings.input_mode === "uhid" ? "btn-primary" : ""
+                    }`}
+                    disabled={busy !== null}
+                    onClick={() => void handleSwitchInputMode("uhid")}
+                  >
+                    🖱️ 仮想マウス (UHID)
+                  </button>
+                </div>
+              </div>
+              <div className="muted">
+                {settings.input_mode === "sdk_touch" ? (
+                  <>
+                    画面上をクリック・ドラッグするだけで指と同じように直接操作できます（右クリック=戻る／中クリック=ホーム）。反応しない場合は POCO F7 の開発者オプションで{" "}
+                    <strong>「USB デバッグ（セキュリティ設定）」を ON</strong> にしてください。
+                  </>
+                ) : (
+                  <>
+                    セキュリティ設定不要。リモート画面内を <strong>1 回クリック</strong> するとスマホ画面上に矢印カーソルが出て操作できます（<strong>左 Alt</strong> で PC カーソル復帰）。
+                  </>
+                )}
+              </div>
+
+              {isTunnelConnected && (
+                <div className="quick-bar" style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleSendKey(3)}
+                  >
+                    🏠 ホーム
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleSendKey(4)}
+                  >
+                    ◀ 戻る
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleSendKey(187)}
+                  >
+                    ▢ 履歴
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleSendKey(26)}
+                  >
+                    ⏻ 電源/画面ON
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleSendKey(24)}
+                  >
+                    🔊 音量＋
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleSendKey(25)}
+                  >
+                    🔉 音量－
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Live Telemetry Panel */}
           <div className="telemetry-grid">
@@ -727,9 +976,12 @@ export function App() {
                       })
                     }
                   >
+                    <option value={720}>720px (最軽量)</option>
+                    <option value={960}>960px (ゼロ遅延推奨)</option>
                     <option value={1080}>1080px (4G 低帯域)</option>
-                    <option value={1280}>1280px (低遅延)</option>
-                    <option value={1600}>1600px (標準高精細)</option>
+                    <option value={1280}>1280px (低遅延 HD)</option>
+                    <option value={1440}>1440px (標準バランス)</option>
+                    <option value={1600}>1600px (高精細)</option>
                     <option value={1920}>1920px (フルHD)</option>
                     <option value={0}>ネイティブ解像度</option>
                   </select>
@@ -754,7 +1006,7 @@ export function App() {
               </div>
 
               <div className="card-header">
-                <h2 className="card-title">4. HyperOS 4 入力 & 非管理者ネットワーク設定</h2>
+                <h2 className="card-title">4. HyperOS 4 入力 & 通信経路（遅延対策）</h2>
               </div>
 
               <div className="form-grid">
@@ -769,17 +1021,17 @@ export function App() {
                       })
                     }
                   >
-                    <option value="uhid">
-                      UHID 仮想マウス/キーボード（推奨・セキュリティ設定不要）
-                    </option>
                     <option value="sdk_touch">
-                      標準タッチ入力（セキュリティ設定 ON 環境向け）
+                      直接タッチ操作 (SDK — 画面クリックで即操作・推奨)
+                    </option>
+                    <option value="uhid">
+                      仮想マウス (UHID — セキュリティ設定不要・左Altで解除)
                     </option>
                   </select>
                 </label>
 
                 <label className="field">
-                  <span>Windows ファイアウォール保護モード</span>
+                  <span>通信経路モード（切断→再接続で反映）</span>
                   <select
                     value={settings.transport_policy}
                     onChange={(e) =>
@@ -790,11 +1042,11 @@ export function App() {
                       })
                     }
                   >
-                    <option value="strict_relay_only">
-                      Strict Relay-Only (TLS 443 のみ・UAC ゼロ保証)
-                    </option>
                     <option value="auto_p2p">
-                      Auto P2P QUIC (直接ホールパンチング＋リレー)
+                      Auto P2P QUIC (直接接続で超低遅延・自動リレー併用)
+                    </option>
+                    <option value="strict_relay_only">
+                      Strict Relay-Only (TLS 443 専用・Firewall 警告ゼロ)
                     </option>
                   </select>
                 </label>
