@@ -434,6 +434,10 @@ body {
   border-color: var(--warn);
 }
 
+.alert--ok {
+  border-color: var(--ok);
+}
+
 .alert--danger {
   border-color: var(--danger);
 }

@@ -9,7 +9,9 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -75,6 +78,10 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -132,8 +139,9 @@ private fun CompanionScreen() {
         modifier = Modifier
             .fillMaxSize()
             .background(CanvasDark)
+            .safeDrawingPadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 20.dp),
+            .padding(horizontal = 16.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text(
@@ -191,7 +199,7 @@ private fun CompanionScreen() {
                 )
                 Text(
                     text = "ローカル ADB (127.0.0.1:${store.getLocalAdbPort()}): " +
-                        if (effectiveAdbReady) "稼働中 (OK)" else "停止中 — 再起動後は再有効化が必要",
+                        if (effectiveAdbReady) "稼働中 (OK)" else "停止中 — PCアプリの「ADB 5555 有効化」で有効化",
                     color = if (effectiveAdbReady) SignalEmerald else DangerRed,
                     style = MaterialTheme.typography.bodySmall,
                 )
@@ -230,22 +238,30 @@ private fun CompanionScreen() {
                     }
                 }
 
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            adbReadyManual = withContext(Dispatchers.IO) {
-                                TunnelForegroundService.probeAdbNow(store.getLocalAdbPort())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                adbReadyManual = withContext(Dispatchers.IO) {
+                                    TunnelForegroundService.probeAdbNow(store.getLocalAdbPort())
+                                }
+                                statusBanner = if (adbReadyManual) {
+                                    "127.0.0.1:${store.getLocalAdbPort()} で adbd の稼働を確認しました！"
+                                } else {
+                                    "ローカル ADB が停止中です。Windows 11 アプリの「ADB 5555 有効化 (PS不要)」ボタンから USB または一時 Wi-Fi で 1 回有効化してください。"
+                                }
                             }
-                            statusBanner = if (adbReadyManual) {
-                                "127.0.0.1:${store.getLocalAdbPort()} で adbd の稼働を確認しました。"
-                            } else {
-                                "ローカル ADB に接続できません。USB または一時 Wi-Fi で adb tcpip ${store.getLocalAdbPort()} を有効化してください。"
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("ローカル ADB (127.0.0.1:5555) 稼働チェック")
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("ADB 稼働チェック")
+                    }
+                    OutlinedButton(
+                        onClick = { DeviceTelemetryCollector.openDeveloperOptions(context) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("開発者オプション")
+                    }
                 }
             }
         }

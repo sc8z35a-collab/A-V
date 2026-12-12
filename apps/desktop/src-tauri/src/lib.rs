@@ -33,6 +33,8 @@ pub fn run() {
             commands::disconnect_tunnel,
             commands::launch_scrcpy,
             commands::stop_scrcpy,
+            commands::enable_phone_adb_usb,
+            commands::enable_phone_adb_wifi,
         ])
         .run(tauri::generate_context!())
         .expect("error while running POCO Remote desktop application");

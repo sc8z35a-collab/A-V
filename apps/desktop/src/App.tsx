@@ -101,16 +101,29 @@ export function App() {
   const [diag, setDiag] = useState<EnvironmentDiagnostics | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [successBanner, setSuccessBanner] = useState<string | null>(null);
   const [hyperosWarning, setHyperosWarning] = useState<boolean>(false);
 
-  // Pairing modal state
+  // Native <dialog> modals
   const pairDialogRef = useRef<HTMLDialogElement>(null);
   const guideDialogRef = useRef<HTMLDialogElement>(null);
+  const adbDialogRef = useRef<HTMLDialogElement>(null);
   const pairTitleId = useId();
   const guideTitleId = useId();
+  const adbTitleId = useId();
   const [pcPairing, setPcPairing] = useState<PcPairingPayload | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [phoneTicketInput, setPhoneTicketInput] = useState<string>("");
+
+  // PowerShell-free ADB 5555 setup modal state
+  const [adbTab, setAdbTab] = useState<"usb" | "wifi">("usb");
+  const [wifiPairAddr, setWifiPairAddr] = useState<string>("");
+  const [wifiPairCode, setWifiPairCode] = useState<string>("");
+  const [wifiConnectAddr, setWifiConnectAddr] = useState<string>("");
+  const [adbDialogFeedback, setAdbDialogFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
 
   const refreshAll = async () => {
     if (!isTauriRuntime()) return;
@@ -133,11 +146,13 @@ export function App() {
     void refreshAll();
     const cleanupPair = attachClosedByFallback(pairDialogRef.current);
     const cleanupGuide = attachClosedByFallback(guideDialogRef.current);
+    const cleanupAdb = attachClosedByFallback(adbDialogRef.current);
 
     if (!isTauriRuntime()) {
       return () => {
         cleanupPair();
         cleanupGuide();
+        cleanupAdb();
       };
     }
 
@@ -162,6 +177,7 @@ export function App() {
     return () => {
       cleanupPair();
       cleanupGuide();
+      cleanupAdb();
       for (const p of unlistenPromises) {
         void p.then((unlisten) => unlisten());
       }
@@ -306,11 +322,57 @@ export function App() {
     }
   };
 
+  const openAdbDialog = () => {
+    setAdbDialogFeedback(null);
+    adbDialogRef.current?.showModal();
+  };
+
+  const handleEnableAdbUsb = async () => {
+    setBusy("adb-usb");
+    setAdbDialogFeedback(null);
+    try {
+      const msg = await invoke<string>("enable_phone_adb_usb", { port: 5555 });
+      setAdbDialogFeedback({ kind: "ok", text: msg });
+      setSuccessBanner(msg);
+      setErrorBanner(null);
+      await refreshAll();
+    } catch (err) {
+      setAdbDialogFeedback({ kind: "error", text: String(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleEnableAdbWifi = async () => {
+    setBusy("adb-wifi");
+    setAdbDialogFeedback(null);
+    try {
+      const msg = await invoke<string>("enable_phone_adb_wifi", {
+        pairAddr: wifiPairAddr.trim() || null,
+        pairCode: wifiPairCode.trim() || null,
+        connectAddr: wifiConnectAddr.trim(),
+        port: 5555,
+      });
+      setAdbDialogFeedback({ kind: "ok", text: msg });
+      setSuccessBanner(msg);
+      setErrorBanner(null);
+      setWifiPairCode("");
+      await refreshAll();
+    } catch (err) {
+      setAdbDialogFeedback({ kind: "error", text: String(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const settings = appState?.settings;
   const tunnel = appState?.tunnel_status;
   const isTunnelConnected = tunnel?.state === "connected";
   const scrcpyRunning = appState?.scrcpy_status.running ?? false;
   const telemetry = tunnel?.telemetry;
+  const isLocalAdbError =
+    Boolean(errorBanner?.includes("LOCAL_ADB_STOPPED")) ||
+    Boolean(errorBanner?.includes("ADB接続に失敗"));
 
   return (
     <div className="app-shell">
@@ -341,6 +403,13 @@ export function App() {
           </span>
           <button
             type="button"
+            className="btn btn-primary"
+            onClick={openAdbDialog}
+          >
+            ADB 5555 有効化 (PS不要)
+          </button>
+          <button
+            type="button"
             className="btn"
             onClick={() => guideDialogRef.current?.showModal()}
           >
@@ -349,9 +418,26 @@ export function App() {
         </div>
       </header>
 
+      {successBanner && (
+        <div className="alert alert--ok" role="status">
+          <strong>完了:</strong> {successBanner}
+        </div>
+      )}
+
       {errorBanner && (
         <div className="alert alert--danger" role="alert">
-          <strong>エラー:</strong> {errorBanner}
+          <strong>エラー:</strong> {errorBanner.replace(/^LOCAL_ADB_STOPPED:\s*/, "")}
+          {isLocalAdbError && (
+            <div className="btn-row" style={{ marginTop: 8 }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={openAdbDialog}
+              >
+                今すぐ ADB 5555 を有効化（PowerShell 不要）
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -858,6 +944,151 @@ export function App() {
         </div>
       </dialog>
 
+      {/* Native Modal Dialog: PowerShell-Free ADB 5555 Activator */}
+      <dialog
+        ref={adbDialogRef}
+        aria-labelledby={adbTitleId}
+        {...({ closedby: "any" } as Record<string, string>)}
+      >
+        <div className="dialog-body">
+          <h1 id={adbTitleId}>ローカル ADB (5555) 有効化 — PowerShell / コマンド不要</h1>
+          <p className="muted" style={{ margin: 0 }}>
+            このアプリが内蔵の <code>adb.exe</code> を直接実行するため、PowerShell や
+            コマンドプロンプトが使えない制限付き Windows 11 環境でも有効化できます。一度有効化すれば、次回スマホ再起動まで
+            USB・Wi-Fi なしの 4G/5G 単体で操作できます。
+          </p>
+
+          <div className="btn-row">
+            <button
+              type="button"
+              className={`btn ${adbTab === "usb" ? "btn-primary" : ""}`}
+              style={{ flex: 1 }}
+              onClick={() => {
+                setAdbTab("usb");
+                setAdbDialogFeedback(null);
+              }}
+            >
+              方法 A: USB ケーブル (最速・1クリック)
+            </button>
+            <button
+              type="button"
+              className={`btn ${adbTab === "wifi" ? "btn-primary" : ""}`}
+              style={{ flex: 1 }}
+              onClick={() => {
+                setAdbTab("wifi");
+                setAdbDialogFeedback(null);
+              }}
+            >
+              方法 B: ケーブルなし (一時 Wi-Fi)
+            </button>
+          </div>
+
+          {adbTab === "usb" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <ol style={{ margin: 0, paddingLeft: 20, fontSize: "0.84rem" }}>
+                <li>
+                  POCO F7 で <strong>設定 → デバイス情報 → OS バージョンを 7 回タップ</strong>
+                </li>
+                <li>
+                  <strong>設定 → 追加設定 → 開発者向けオプション → USB デバッグ</strong> を ON
+                </li>
+                <li>
+                  USB ケーブルで PC と繋ぎ、スマホ画面の「USB デバッグを許可」をタップ
+                </li>
+                <li>下のボタンを 1 回クリック（完了後すぐ USB を抜けます）</li>
+              </ol>
+              <button
+                type="button"
+                className="btn btn-primary btn-block"
+                disabled={busy !== null}
+                onClick={() => void handleEnableAdbUsb()}
+              >
+                {busy === "adb-usb"
+                  ? "USB 端末を検出して有効化中..."
+                  : "USB 接続の POCO F7 で ADB (5555) を有効化"}
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <ol style={{ margin: 0, paddingLeft: 20, fontSize: "0.84rem" }}>
+                <li>
+                  PC と同じ Wi-Fi に一時接続し、POCO F7 の{" "}
+                  <strong>開発者向けオプション → ワイヤレスデバッグ</strong> を ON にして開く
+                </li>
+                <li>
+                  初回のみ「ペア設定コードによるデバイスのペア設定」の IP:ポート と 6 桁コードを入力
+                </li>
+                <li>
+                  ワイヤレスデバッグ画面のメイン「IP アドレスとポート」を入力して実行（完了後は Wi-Fi を切って 4G/5G で利用可）
+                </li>
+              </ol>
+
+              <div className="form-grid">
+                <label className="field">
+                  <span>ペアリング用 IP:ポート (初回のみ)</span>
+                  <input
+                    type="text"
+                    className="mono"
+                    placeholder="192.168.1.25:41234"
+                    value={wifiPairAddr}
+                    onChange={(e) => setWifiPairAddr(e.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span>6 桁ペアリングコード (初回のみ)</span>
+                  <input
+                    type="text"
+                    className="mono"
+                    placeholder="123456"
+                    value={wifiPairCode}
+                    onChange={(e) => setWifiPairCode(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              <label className="field">
+                <span>ワイヤレスデバッグ メイン IP:ポート (必須)</span>
+                <input
+                  type="text"
+                  className="mono"
+                  placeholder="192.168.1.25:38421"
+                  value={wifiConnectAddr}
+                  onChange={(e) => setWifiConnectAddr(e.target.value)}
+                />
+              </label>
+
+              <button
+                type="button"
+                className="btn btn-primary btn-block"
+                disabled={busy !== null || !wifiConnectAddr.trim()}
+                onClick={() => void handleEnableAdbWifi()}
+              >
+                {busy === "adb-wifi"
+                  ? "一時 Wi-Fi 経由で有効化中..."
+                  : "一時 Wi-Fi で ADB (5555) を有効化"}
+              </button>
+            </div>
+          )}
+
+          {adbDialogFeedback && (
+            <div
+              className={`alert ${
+                adbDialogFeedback.kind === "ok" ? "alert--ok" : "alert--danger"
+              }`}
+              role="status"
+            >
+              {adbDialogFeedback.text}
+            </div>
+          )}
+
+          <form method="dialog" className="btn-row" style={{ justifyContent: "flex-end" }}>
+            <button type="submit" className="btn">
+              閉じる
+            </button>
+          </form>
+        </div>
+      </dialog>
+
       {/* Native Modal Dialog: HyperOS 4 & Android 17 Guide */}
       <dialog
         ref={guideDialogRef}
@@ -873,10 +1104,10 @@ export function App() {
               <em>自動起動 → ON</em> に設定してください。
             </li>
             <li>
-              <strong>ローカル ADB (127.0.0.1:5555) の有効化:</strong>{" "}
-              スマホ再起動後は、一時的に USB 接続して <code>adb tcpip 5555</code>{" "}
-              を送るか、一時的な Wi-Fi 接続中にコンパニオンアプリで有効化すると、以降は
-              Wi-Fi OFF の 4G/5G 回線のみで次回再起動までずっと操作できます。
+              <strong>ローカル ADB (127.0.0.1:5555) の有効化（PowerShell 不要）:</strong>{" "}
+              スマホ再起動後は、本アプリ右上の <strong>「ADB 5555 有効化 (PS不要)」</strong>{" "}
+              ボタンから USB または一時 Wi-Fi で 1 回だけ有効化してください。以降は Wi-Fi OFF の
+              4G/5G 回線のみで次回再起動まで操作できます。
             </li>
             <li>
               <strong>HyperOS 入力ブロック対策:</strong> 標準設定の{" "}

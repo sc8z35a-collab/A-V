@@ -136,33 +136,69 @@ pub fn configure_portable_env(cmd: &mut Command, adb_home: &Path, enable_adb_mdn
     }
 }
 
-/// Runs `adb connect <loopback_addr>` through the encrypted loopback tunnel.
+/// Ensures the local loopback `adb` daemon (`127.0.0.1:5037`) is running before issuing commands.
+pub async fn adb_ensure_server(
+    adb_path: &Path,
+    adb_home: &Path,
+    enable_adb_mdns: bool,
+) -> Result<(), String> {
+    let mut cmd = Command::new(adb_path);
+    cmd.arg("start-server");
+    configure_portable_env(&mut cmd, adb_home, enable_adb_mdns);
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("adb start-server の起動に失敗しました: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("adb start-server エラー: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+/// Runs `adb connect <loopback_addr>` through the encrypted loopback tunnel with startup retry.
 pub async fn adb_connect_loopback(
     adb_path: &Path,
     adb_home: &Path,
     enable_adb_mdns: bool,
     loopback_addr: &str,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(adb_path);
-    cmd.args(["connect", loopback_addr]);
-    configure_portable_env(&mut cmd, adb_home, enable_adb_mdns);
+    adb_ensure_server(adb_path, adb_home, enable_adb_mdns).await?;
 
-    let output = cmd
-        .output()
-        .await
-        .map_err(|e| format!("failed launching adb: {e}"))?;
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-    .trim()
-    .to_string();
+    let mut last_msg = String::new();
+    for attempt in 1..=2 {
+        let mut cmd = Command::new(adb_path);
+        cmd.args(["connect", loopback_addr]);
+        configure_portable_env(&mut cmd, adb_home, enable_adb_mdns);
 
-    if !output.status.success() || combined.contains("cannot connect") || combined.contains("failed") {
-        return Err(format!("adb connect failed: {combined}"));
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("failed launching adb: {e}"))?;
+        let combined = format!(
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .trim()
+        .to_string();
+
+        let ok = output.status.success()
+            && !combined.contains("cannot connect")
+            && !combined.contains("failed to connect")
+            && (combined.contains("connected to") || combined.contains("already connected"));
+        if ok {
+            return Ok(combined);
+        }
+        last_msg = combined;
+        if attempt == 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        }
     }
-    Ok(combined)
+
+    Err(format!(
+        "ADB接続に失敗しました ({last_msg})。POCO F7 側の「ローカル ADB (127.0.0.1:5555)」が稼働中になっているか確認してください。"
+    ))
 }
 
 /// Runs `adb disconnect <loopback_addr>` cleanly during shutdown.
@@ -176,6 +212,198 @@ pub async fn adb_disconnect_loopback(
     cmd.args(["disconnect", loopback_addr]);
     configure_portable_env(&mut cmd, adb_home, enable_adb_mdns);
     let _ = cmd.output().await;
+}
+
+/// Parses `adb devices` stdout into `(serial, state)` pairs.
+pub fn parse_adb_devices_output(stdout: &str) -> Vec<(String, String)> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('*')
+                || trimmed.starts_with("List of devices")
+            {
+                return None;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let serial = parts.next()?.to_string();
+            let state = parts.next()?.to_string();
+            Some((serial, state))
+        })
+        .collect()
+}
+
+/// Enables `adb tcpip <port>` directly over USB without requiring PowerShell or cmd.exe.
+pub async fn adb_enable_tcpip_via_usb(
+    adb_path: &Path,
+    adb_home: &Path,
+    enable_adb_mdns: bool,
+    port: u16,
+) -> Result<String, String> {
+    if port < 1024 {
+        return Err("ポート番号は 1024〜65535 の範囲で指定してください".to_string());
+    }
+    adb_ensure_server(adb_path, adb_home, enable_adb_mdns).await?;
+
+    let mut list_cmd = Command::new(adb_path);
+    list_cmd.arg("devices");
+    configure_portable_env(&mut list_cmd, adb_home, enable_adb_mdns);
+    let list_out = list_cmd
+        .output()
+        .await
+        .map_err(|e| format!("adb devices の実行に失敗しました: {e}"))?;
+    let devices = parse_adb_devices_output(&String::from_utf8_lossy(&list_out.stdout));
+
+    let usb_devices: Vec<&(String, String)> = devices
+        .iter()
+        .filter(|(serial, _)| !serial.starts_with("127.0.0.1:") && !serial.contains(':'))
+        .collect();
+
+    if usb_devices.is_empty() {
+        return Err(
+            "USB接続された POCO F7 が見つかりません。データ転送対応ケーブルで接続し、POCO F7 の開発者向けオプションで「USB デバッグ」を ON にしてください。"
+                .to_string(),
+        );
+    }
+
+    if let Some((serial, _)) = usb_devices.iter().find(|(_, st)| st == "unauthorized") {
+        return Err(format!(
+            "端末 ({serial}) が未承認 (unauthorized) です。POCO F7 の画面に表示されている「USB デバッグを許可しますか？」で「許可」をタップしてから再実行してください。"
+        ));
+    }
+
+    let (target_serial, _) = usb_devices
+        .iter()
+        .find(|(_, st)| st == "device")
+        .ok_or_else(|| {
+            "USB端末がオフライン状態です。USBケーブルを挿し直してから再実行してください。"
+                .to_string()
+        })?;
+
+    let mut tcpip_cmd = Command::new(adb_path);
+    tcpip_cmd.args(["-s", target_serial, "tcpip", &port.to_string()]);
+    configure_portable_env(&mut tcpip_cmd, adb_home, enable_adb_mdns);
+    let tcpip_out = tcpip_cmd
+        .output()
+        .await
+        .map_err(|e| format!("adb tcpip 実行エラー: {e}"))?;
+
+    let combined = format!(
+        "{} {}",
+        String::from_utf8_lossy(&tcpip_out.stdout).trim(),
+        String::from_utf8_lossy(&tcpip_out.stderr).trim()
+    )
+    .trim()
+    .to_string();
+
+    if !tcpip_out.status.success() || combined.contains("error:") {
+        return Err(format!("adb tcpip {port} に失敗しました: {combined}"));
+    }
+
+    Ok(format!(
+        "USB 経由で端末 ({target_serial}) のローカル ADB (ポート {port}) を有効化しました ({combined})。USB ケーブルを抜いて 4G/5G で接続できます！"
+    ))
+}
+
+/// Enables `adb tcpip <port>` over temporary Wi-Fi Wireless Debugging without PowerShell or cmd.exe.
+pub async fn adb_enable_tcpip_via_wifi(
+    adb_path: &Path,
+    adb_home: &Path,
+    enable_adb_mdns: bool,
+    pair_addr: Option<&str>,
+    pair_code: Option<&str>,
+    connect_addr: &str,
+    port: u16,
+) -> Result<String, String> {
+    let connect_trimmed = connect_addr.trim();
+    if connect_trimmed.is_empty() || !connect_trimmed.contains(':') {
+        return Err(
+            "ワイヤレスデバッグの「IP アドレスとポート」（例: 192.168.1.25:38421）を入力してください。"
+                .to_string(),
+        );
+    }
+    if port < 1024 {
+        return Err("ポート番号は 1024〜65535 の範囲で指定してください".to_string());
+    }
+
+    adb_ensure_server(adb_path, adb_home, enable_adb_mdns).await?;
+
+    // Optional step 1: Pair using 6-digit pairing code if provided.
+    if let (Some(p_addr), Some(p_code)) = (
+        pair_addr.map(str::trim).filter(|s| !s.is_empty()),
+        pair_code.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if !p_addr.contains(':') {
+            return Err("ペアリング用 IP:ポート の形式が正しくありません（例: 192.168.1.25:41234）".to_string());
+        }
+        let mut pair_cmd = Command::new(adb_path);
+        pair_cmd.args(["pair", p_addr, p_code]);
+        configure_portable_env(&mut pair_cmd, adb_home, enable_adb_mdns);
+        let pair_out = pair_cmd
+            .output()
+            .await
+            .map_err(|e| format!("adb pair 実行エラー: {e}"))?;
+        let pair_msg = format!(
+            "{} {}",
+            String::from_utf8_lossy(&pair_out.stdout).trim(),
+            String::from_utf8_lossy(&pair_out.stderr).trim()
+        )
+        .trim()
+        .to_string();
+        if !pair_out.status.success() || pair_msg.contains("Failed") || pair_msg.contains("error:") {
+            return Err(format!("ワイヤレスデバッグのペアリングに失敗しました: {pair_msg}"));
+        }
+    }
+
+    // Step 2: Connect to the phone's Wireless Debugging main IP:port.
+    let mut conn_cmd = Command::new(adb_path);
+    conn_cmd.args(["connect", connect_trimmed]);
+    configure_portable_env(&mut conn_cmd, adb_home, enable_adb_mdns);
+    let conn_out = conn_cmd
+        .output()
+        .await
+        .map_err(|e| format!("adb connect 実行エラー: {e}"))?;
+    let conn_msg = format!(
+        "{} {}",
+        String::from_utf8_lossy(&conn_out.stdout).trim(),
+        String::from_utf8_lossy(&conn_out.stderr).trim()
+    )
+    .trim()
+    .to_string();
+    if !conn_out.status.success()
+        || conn_msg.contains("cannot connect")
+        || conn_msg.contains("failed to connect")
+    {
+        return Err(format!("一時 Wi-Fi ADB 接続に失敗しました: {conn_msg}"));
+    }
+
+    // Step 3: Switch phone adbd into loopback-reachable TCP 5555 mode.
+    let mut tcpip_cmd = Command::new(adb_path);
+    tcpip_cmd.args(["-s", connect_trimmed, "tcpip", &port.to_string()]);
+    configure_portable_env(&mut tcpip_cmd, adb_home, enable_adb_mdns);
+    let tcpip_out = tcpip_cmd
+        .output()
+        .await
+        .map_err(|e| format!("adb tcpip 実行エラー: {e}"))?;
+    let tcpip_msg = format!(
+        "{} {}",
+        String::from_utf8_lossy(&tcpip_out.stdout).trim(),
+        String::from_utf8_lossy(&tcpip_out.stderr).trim()
+    )
+    .trim()
+    .to_string();
+
+    // Cleanly disconnect the temporary LAN ADB session.
+    adb_disconnect_loopback(adb_path, adb_home, enable_adb_mdns, connect_trimmed).await;
+
+    if !tcpip_out.status.success() || tcpip_msg.contains("error:") {
+        return Err(format!("adb tcpip {port} に失敗しました: {tcpip_msg}"));
+    }
+
+    Ok(format!(
+        "一時 Wi-Fi 経由でローカル ADB (ポート {port}) を有効化しました ({tcpip_msg})。以降は POCO F7 の Wi-Fi をオフにして 4G/5G のみで操作できます！"
+    ))
 }
 
 /// Checks if a scrcpy log line indicates Xiaomi HyperOS `INJECT_EVENTS` input blocking.
@@ -376,5 +604,26 @@ mod tests {
             "Make sure you have enabled \"USB debugging (Security Settings)\""
         ));
         assert!(!is_hyperos_inject_events_error("INFO: Texture: 1280x2800"));
+    }
+
+    #[test]
+    fn parses_adb_devices_output_ignoring_daemon_messages() {
+        let sample = "\
+* daemon not running; starting now at tcp:5037
+* daemon started successfully
+List of devices attached
+127.0.0.1:50081\toffline
+abc123poco\tdevice
+def456poco\tunauthorized
+";
+        let parsed = parse_adb_devices_output(sample);
+        assert_eq!(
+            parsed,
+            vec![
+                ("127.0.0.1:50081".to_string(), "offline".to_string()),
+                ("abc123poco".to_string(), "device".to_string()),
+                ("def456poco".to_string(), "unauthorized".to_string()),
+            ]
+        );
     }
 }

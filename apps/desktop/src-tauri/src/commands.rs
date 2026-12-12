@@ -15,6 +15,7 @@ use tunnel_core::{
 use crate::binaries::{EnvironmentDiagnostics, collect_diagnostics, resolve_binaries};
 use crate::scrcpy_runner::{
     ManagedScrcpyProcess, ScrcpySessionStatus, adb_connect_loopback, adb_disconnect_loopback,
+    adb_enable_tcpip_via_usb, adb_enable_tcpip_via_wifi,
 };
 use crate::storage::{AppSettings, InputMode, PairedPhone, PersistedConfig, PortableStorage};
 
@@ -335,13 +336,22 @@ pub async fn launch_scrcpy(
     state: State<'_, AppState>,
     force_uhid: Option<bool>,
 ) -> Result<ScrcpySessionStatus, String> {
-    let proxy_addr = {
+    let (proxy_addr, phone_adb_ready) = {
         let guard = state.tunnel.lock().await;
         let client = guard.as_ref().ok_or_else(|| {
             "先に POCO F7 への暗号化トンネルを接続してください".to_string()
         })?;
-        client.local_proxy_addr().to_string()
+        let st = client.status();
+        let ready = st.telemetry.map(|t| t.local_adb_ready).unwrap_or(true);
+        (client.local_proxy_addr().to_string(), ready)
     };
+
+    if !phone_adb_ready {
+        return Err(
+            "LOCAL_ADB_STOPPED: E2EE トンネルは接続済みですが、POCO F7 側の「ローカル ADB (127.0.0.1:5555)」が停止中です。上の「ADB 5555 有効化 (PowerShell 不要)」ボタンから USB または一時 Wi-Fi で 1 回有効化してください。"
+                .to_string(),
+        );
+    }
 
     let bins = resolve_binaries();
     let adb_path = bins.adb_path.ok_or_else(|| {
@@ -399,6 +409,70 @@ pub async fn launch_scrcpy(
         .await?;
 
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn enable_phone_adb_usb(
+    state: State<'_, AppState>,
+    port: Option<u16>,
+) -> Result<String, String> {
+    let bins = resolve_binaries();
+    let adb_path = bins.adb_path.ok_or_else(|| {
+        "adb.exe (Platform-Tools 37.x) が見つかりません。bin/ フォルダを確認してください"
+            .to_string()
+    })?;
+    let enable_mdns = state.config.lock().await.settings.enable_adb_mdns;
+    let target_port = port.unwrap_or(5555);
+
+    state
+        .push_log(format!(
+            "[setup] USB 経由で POCO F7 のローカル ADB (ポート {target_port}) を有効化中..."
+        ))
+        .await;
+    let msg = adb_enable_tcpip_via_usb(
+        &adb_path,
+        state.storage.adb_home_dir(),
+        enable_mdns,
+        target_port,
+    )
+    .await?;
+    state.push_log(format!("[setup] {msg}")).await;
+    Ok(msg)
+}
+
+#[tauri::command]
+pub async fn enable_phone_adb_wifi(
+    state: State<'_, AppState>,
+    pair_addr: Option<String>,
+    pair_code: Option<String>,
+    connect_addr: String,
+    port: Option<u16>,
+) -> Result<String, String> {
+    let bins = resolve_binaries();
+    let adb_path = bins.adb_path.ok_or_else(|| {
+        "adb.exe (Platform-Tools 37.x) が見つかりません。bin/ フォルダを確認してください"
+            .to_string()
+    })?;
+    let enable_mdns = state.config.lock().await.settings.enable_adb_mdns;
+    let target_port = port.unwrap_or(5555);
+
+    state
+        .push_log(format!(
+            "[setup] 一時 Wi-Fi 経由でローカル ADB (ポート {target_port}) を有効化中 ({connect_addr})..."
+        ))
+        .await;
+    let msg = adb_enable_tcpip_via_wifi(
+        &adb_path,
+        state.storage.adb_home_dir(),
+        enable_mdns,
+        pair_addr.as_deref(),
+        pair_code.as_deref(),
+        &connect_addr,
+        target_port,
+    )
+    .await?;
+    state.push_log(format!("[setup] {msg}")).await;
+    Ok(msg)
 }
 
 #[tauri::command]
