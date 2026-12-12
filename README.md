@@ -8,7 +8,7 @@
   - **ポータブル ZIP 配布**：解凍して `POCO-Remote.exe` をダブルクリックするだけ。インストーラー・レジストリ（`HKLM`）・`Program Files` 書込一切なし。
   - **明示的 `asInvoker` マニフェスト**＋OS 標準 WebView2 活用（VC++ / .NET 追加導入不要）。
   - **ドライバゼロ**：VPN 仮想 NIC（TUN/TAP）も Xiaomi USB ドライバも不要。
-  - **Windows Defender ファイアウォール UAC 回避**：標準で `StrictRelayOnly`（`iroh` の `clear_ip_transports()` により TLS 443 アウトバウンド専用）＋ `127.0.0.1` ループバック限定プロキシ ＋ `ADB_MDNS=0` ＋ `scrcpy --tunnel-forward` を採用。
+  - **Windows Defender ファイアウォール UAC 回避**：標準で `StrictRelayOnly`（`iroh` の `clear_ip_transports()` により TLS 443 アウトバウンド専用）＋ `127.0.0.1` ループバック限定プロキシ ＋ `ADB_MDNS=0` ＋ `scrcpy --force-adb-forward` を採用。
 - **POCO F7（Snapdragon 8s Gen 4 / HyperOS 4 / Android 17）最適化**
   - **公式 `scrcpy v5.1`（Windows GPU ハードウェアデコード / Android 17 仮想ディスプレイ対応）＋ `adb 37.0.4`** を SHA-256 検証のうえビルド時同梱。
   - **HyperOS 4 の `INJECT_EVENTS` 入力ブロック対策**：デフォルトで **UHID 仮想マウス／キーボード（`--mouse=uhid --keyboard=uhid`）** に対応し、SIM・Xiaomi アカウントが必要な「USBデバッグ（セキュリティ設定）」なしでも操作可能（エラー自動検知＆ワンクリック切替付き）。

@@ -162,6 +162,11 @@ export function App() {
           prev ? { ...prev, tunnel_status: event.payload } : prev
         );
       }),
+      listen<ScrcpySessionStatus>("scrcpy-status", (event) => {
+        setAppState((prev) =>
+          prev ? { ...prev, scrcpy_status: event.payload } : prev
+        );
+      }),
       listen<string>("scrcpy-log", (event) => {
         setAppState((prev) =>
           prev
@@ -383,7 +388,7 @@ export function App() {
             F7
           </div>
           <div>
-            <h1 className="brand-title">POCO Remote v0.1.2</h1>
+            <h1 className="brand-title">POCO Remote v0.1.3</h1>
             <p className="brand-sub">
               Windows 11 非管理者ポータブル × POCO F7 (HyperOS 4 / Android 17)
             </p>
@@ -1137,7 +1142,7 @@ export function App() {
             <li>
               <strong>Windows 11 完全非管理者保証:</strong>{" "}
               Strict Relay-Only（TLS 443）＋ <code>ADB_MDNS=0</code> ＋{" "}
-              <code>--tunnel-forward</code> により、UAC 昇格やファイアウォール許可ダイアログなしで動作します。
+              <code>--force-adb-forward</code> により、UAC 昇格やファイアウォール許可ダイアログなしで動作します。
             </li>
           </ol>
           <form method="dialog" className="btn-row" style={{ justifyContent: "flex-end" }}>

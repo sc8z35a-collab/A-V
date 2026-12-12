@@ -398,6 +398,7 @@ pub async fn launch_scrcpy(
 
     let logs_arc = state.logs.clone();
     let app_for_log = app.clone();
+    let app_for_exit = app.clone();
     let status = state
         .scrcpy
         .spawn(
@@ -422,9 +423,13 @@ pub async fn launch_scrcpy(
                     }
                 });
             },
+            move |updated_status| {
+                let _ = app_for_exit.emit("scrcpy-status", &updated_status);
+            },
         )
         .await?;
 
+    let _ = app.emit("scrcpy-status", &status);
     Ok(status)
 }
 

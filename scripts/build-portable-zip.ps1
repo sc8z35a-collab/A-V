@@ -8,7 +8,7 @@ param(
     [ValidateSet("win64", "winarm64")]
     [string]$Arch = "win64",
 
-    [string]$Version = "0.1.2",
+    [string]$Version = "0.1.3",
 
     [switch]$SkipBinaryFetch
 )
@@ -73,7 +73,7 @@ POCO Remote v$Version (Windows 11 完全非管理者ポータブル版)
   portable_data/ に保存されます（レジストリ書込なし）。
 - ファイアウォール警告を避けるため、初期設定では
   「Strict Relay-Only (TLS 443 アウトバウンド専用)」と
-  「ADB_MDNS=0」「--tunnel-forward」が有効になっています。
+  「ADB_MDNS=0」「--force-adb-forward」が有効になっています。
 
 同梱ツール (公式SHA-256検証済み):
 - Genymobile scrcpy v5.1 (GPUハードウェアデコード / Android 17対応)

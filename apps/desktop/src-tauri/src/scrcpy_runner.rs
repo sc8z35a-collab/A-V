@@ -40,8 +40,8 @@ pub fn build_scrcpy_args(serial: &str, settings: &AppSettings) -> Vec<String> {
     let mut args = vec![
         "-s".to_string(),
         serial.to_string(),
-        // CRITICAL for Windows non-admin / zero Firewall UAC: use forward tunnel (PC -> Phone over loopback).
-        "--tunnel-forward".to_string(),
+        // CRITICAL for Windows non-admin / zero Firewall UAC: use `adb forward` instead of `adb reverse`.
+        "--force-adb-forward".to_string(),
         "--window-title=POCO F7 Remote (HyperOS 4 / Android 17)".to_string(),
     ];
 
@@ -64,14 +64,9 @@ pub fn build_scrcpy_args(serial: &str, settings: &AppSettings) -> Vec<String> {
         args.push(format!("--video-bit-rate={bit_rate_mbps}M"));
     }
 
-    // scrcpy v5.0/v5.1 enables GPU hardware decoding by default; allow explicit software fallback if disabled.
+    // scrcpy v5.1 enables GPU hardware decoding (`--hwdec=auto`) by default; disable explicitly if unchecked.
     if !settings.hardware_decoding {
-        let sw_decoder = match codec {
-            VideoCodec::H265 => "hevc",
-            VideoCodec::Av1 => "libdav1d",
-            VideoCodec::H264 => "h264",
-        };
-        args.push(format!("--video-decoder={sw_decoder}"));
+        args.push("--hwdec=disabled".to_string());
     }
 
     // HyperOS 4 input handling: UHID bypasses Xiaomi's INJECT_EVENTS ("USB debugging (Security settings)") lock.
@@ -492,8 +487,8 @@ impl Default for ManagedScrcpyProcess {
 }
 
 impl ManagedScrcpyProcess {
-    /// Spawns `scrcpy` pointing at `serial`, streaming stdout/stderr into `on_log`.
-    pub async fn spawn<F>(
+    /// Spawns `scrcpy` pointing at `serial`, streaming stdout/stderr into `on_log` and notifying `on_exit`.
+    pub async fn spawn<F, E>(
         &self,
         scrcpy_path: &Path,
         adb_path: Option<&Path>,
@@ -501,9 +496,11 @@ impl ManagedScrcpyProcess {
         serial: &str,
         settings: &AppSettings,
         on_log: F,
+        on_exit: E,
     ) -> Result<ScrcpySessionStatus, String>
     where
         F: Fn(String, bool) + Send + Sync + 'static,
+        E: Fn(ScrcpySessionStatus) + Send + Sync + 'static,
     {
         self.stop().await;
 
@@ -512,6 +509,9 @@ impl ManagedScrcpyProcess {
         cmd.args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(bin_dir) = scrcpy_path.parent() {
+            cmd.current_dir(bin_dir);
+        }
         configure_portable_env(&mut cmd, adb_home, settings.enable_adb_mdns);
         if let Some(adb) = adb_path {
             cmd.env("ADB", adb);
@@ -543,8 +543,11 @@ impl ManagedScrcpyProcess {
         }
 
         let on_log = Arc::new(on_log);
+        let on_exit = Arc::new(on_exit);
+        let last_stderr = Arc::new(Mutex::new(Option::<String>::None));
         let status_for_err = self.status.clone();
         let on_log_err = on_log.clone();
+        let last_stderr_err = last_stderr.clone();
 
         if let Some(out) = stdout {
             let on_log_out = on_log.clone();
@@ -566,15 +569,45 @@ impl ManagedScrcpyProcess {
                         let mut s = status_for_err.lock().await;
                         s.hyperos_inject_error_detected = true;
                     }
+                    {
+                        let mut last = last_stderr_err.lock().await;
+                        *last = Some(line.clone());
+                    }
                     on_log_err(format!("[scrcpy:err] {line}"), is_hyperos_err);
                 }
             });
+        }
+
+        // Wait briefly to catch immediate startup failures (e.g., invalid option or missing DLL)
+        // and surface stderr directly to the desktop UI instead of pretending scrcpy is running.
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        {
+            let mut guard = self.child.lock().await;
+            if let Some(proc) = guard.as_mut() {
+                if let Ok(Some(exit)) = proc.try_wait() {
+                    *guard = None;
+                    let updated = {
+                        let mut s = self.status.lock().await;
+                        s.running = false;
+                        s.clone()
+                    };
+                    on_exit(updated);
+                    on_log(format!("[scrcpy] process exited with {exit}"), false);
+                    let detail = last_stderr
+                        .lock()
+                        .await
+                        .clone()
+                        .unwrap_or_else(|| "詳細は下部の接続・プロセスログを確認してください".to_string());
+                    return Err(format!("scrcpy v5.1 の起動に失敗しました ({exit}): {detail}"));
+                }
+            }
         }
 
         // Watch child process exit to keep UI status accurate.
         let child_arc = self.child.clone();
         let status_arc = self.status.clone();
         let on_log_exit = on_log;
+        let on_exit_watch = on_exit;
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -586,15 +619,23 @@ impl ManagedScrcpyProcess {
                     Ok(Some(exit)) => {
                         on_log_exit(format!("[scrcpy] process exited with {exit}"), false);
                         *guard = None;
-                        let mut s = status_arc.lock().await;
-                        s.running = false;
+                        let updated = {
+                            let mut s = status_arc.lock().await;
+                            s.running = false;
+                            s.clone()
+                        };
+                        on_exit_watch(updated);
                         break;
                     }
                     Ok(None) => {}
                     Err(_) => {
                         *guard = None;
-                        let mut s = status_arc.lock().await;
-                        s.running = false;
+                        let updated = {
+                            let mut s = status_arc.lock().await;
+                            s.running = false;
+                            s.clone()
+                        };
+                        on_exit_watch(updated);
                         break;
                     }
                 }
@@ -625,18 +666,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scrcpy_args_default_uses_forward_tunnel_h265_and_uhid() {
+    fn scrcpy_args_default_uses_force_adb_forward_h265_and_uhid() {
         let settings = AppSettings::default();
         let args = build_scrcpy_args("127.0.0.1:15555", &settings);
 
         assert!(args.contains(&"-s".to_string()));
         assert!(args.contains(&"127.0.0.1:15555".to_string()));
-        assert!(args.contains(&"--tunnel-forward".to_string()));
+        assert!(args.contains(&"--force-adb-forward".to_string()));
+        assert!(!args.contains(&"--tunnel-forward".to_string()));
         assert!(args.contains(&"--video-codec=h265".to_string()));
         assert!(args.contains(&"--mouse=uhid".to_string()));
         assert!(args.contains(&"--keyboard=uhid".to_string()));
         assert!(args.contains(&"--no-audio".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--video-decoder=")));
+        assert!(!args.iter().any(|a| a.starts_with("--hwdec=")));
     }
 
     #[test]
@@ -646,11 +689,14 @@ mod tests {
         settings.virtual_display = true;
         settings.enable_audio = true;
         settings.turn_screen_off = true;
+        settings.hardware_decoding = false;
         settings.input_mode = InputMode::SdkTouch;
 
         let args = build_scrcpy_args("127.0.0.1:15555", &settings);
+        assert!(args.contains(&"--force-adb-forward".to_string()));
         assert!(args.contains(&"--max-fps=120".to_string()));
         assert!(args.contains(&"--video-bit-rate=12M".to_string()));
+        assert!(args.contains(&"--hwdec=disabled".to_string()));
         assert!(args.contains(&"--new-display=1920x1080/240".to_string()));
         assert!(args.contains(&"--vd-name=PocoRemote".to_string()));
         assert!(args.contains(&"--audio-codec=opus".to_string()));
